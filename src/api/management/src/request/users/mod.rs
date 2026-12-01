@@ -68,8 +68,6 @@ use crate::{
 
 pub mod service_accounts;
 
-#[cfg(feature = "enterprise")]
-const MAX_LOGIN_USER_AGENT_BYTES: usize = 1024;
 const CLOUD_ADD_MEMBER_REFUSED: &str =
     "On OpenObserve Cloud, add members with an invitation: POST /api/{org}/invites";
 
@@ -712,7 +710,7 @@ pub async fn authentication(
     #[cfg(feature = "enterprise")]
     let mut audit_message = AuditMessage {
         login_ip: real_ip.map(|Extension(ip)| ip.0.to_string()),
-        user_agent: login_user_agent(&headers),
+        user_agent: crate::request::audit_user_agent(&headers),
         user_email: "".to_string(),
         org_id: "".to_string(),
         _timestamp: now_micros(),
@@ -817,6 +815,7 @@ pub async fn authentication(
         let tokens = json::to_string(&AuthTokens {
             access_token,
             refresh_token: "".to_string(),
+            login_id: None,
         })
         .unwrap();
 
@@ -889,6 +888,7 @@ const fn default_exp_in() -> u32 {
 pub async fn get_presigned_url(
     Query(_query): Query<HashMap<String, String>>,
     headers: HeaderMap,
+    #[cfg(feature = "enterprise")] real_ip: Option<Extension<RealIp>>,
     Query(params): Query<PresignedURLGenerator>,
 ) -> Response {
     // Extract basic auth from Authorization header
@@ -946,8 +946,8 @@ pub async fn get_presigned_url(
             .collect::<Vec<_>>()
             .join("&");
         let audit_message = AuditMessage {
-            login_ip: None,
-            user_agent: None,
+            login_ip: real_ip.map(|Extension(ip)| ip.0.to_string()),
+            user_agent: crate::request::audit_user_agent(&headers),
             user_email: user_id,
             org_id: "".to_string(),
             _timestamp: now_micros(),
@@ -993,7 +993,7 @@ pub async fn get_auth(
 
         let mut audit_message = AuditMessage {
             login_ip: real_ip.map(|Extension(ip)| ip.0.to_string()),
-            user_agent: login_user_agent(&headers),
+            user_agent: crate::request::audit_user_agent(&headers),
             user_email: "".to_string(),
             org_id: "".to_string(),
             _timestamp: now_micros(),
@@ -1169,6 +1169,7 @@ pub async fn get_auth(
                 let tokens = AuthTokens {
                     access_token,
                     refresh_token: "".to_string(),
+                    login_id: None,
                 };
 
                 log::debug!("Setting cookie for user: {name} - {cookie_name}");
@@ -1258,18 +1259,6 @@ pub async fn list_roles(Path(_org_id): Path<String>) -> impl IntoResponse {
         .collect::<Vec<RolesResponse>>();
 
     axum::Json(roles)
-}
-
-#[cfg(feature = "enterprise")]
-pub(super) fn login_user_agent(headers: &HeaderMap) -> Option<String> {
-    let header = headers.get(header::USER_AGENT)?;
-    let Ok(agent) = header.to_str() else {
-        return None;
-    };
-    if agent.len() > MAX_LOGIN_USER_AGENT_BYTES || agent.chars().any(char::is_control) {
-        return None;
-    }
-    Some(agent.to_string())
 }
 
 fn check_role_available(role: &UserRole) -> Option<RolesResponse> {

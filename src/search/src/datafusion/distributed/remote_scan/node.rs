@@ -31,11 +31,9 @@ pub struct RemoteScanNodes {
     pub equal_keys: HashMap<TableReference, Vec<KvItem>>,
     pub is_leader: bool, // for super cluster
     pub opentelemetry_context: opentelemetry::Context,
-    pub sampling_config: Option<proto::cluster_rpc::SamplingConfig>,
 }
 
 impl RemoteScanNodes {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         req: Request,
         nodes: Vec<Arc<dyn NodeInfo>>,
@@ -43,7 +41,6 @@ impl RemoteScanNodes {
         equal_keys: HashMap<TableReference, Vec<KvItem>>,
         is_leader: bool,
         opentelemetry_context: opentelemetry::Context,
-        sampling_config: Option<proto::cluster_rpc::SamplingConfig>,
     ) -> Self {
         Self {
             req,
@@ -52,7 +49,6 @@ impl RemoteScanNodes {
             equal_keys,
             is_leader,
             opentelemetry_context,
-            sampling_config,
         }
     }
 
@@ -81,7 +77,6 @@ impl RemoteScanNodes {
             use_cache: self.req.use_cache,
             histogram_interval: self.req.histogram_interval,
             is_analyze: false, // set in distribute Analyze
-            sampling_config: self.sampling_config.clone(),
             clear_cache: self.req.overwrite_cache,
         };
 
@@ -186,7 +181,6 @@ pub struct SearchInfos {
     pub use_cache: bool,
     pub histogram_interval: i64,
     pub is_analyze: bool,
-    pub sampling_config: Option<proto::cluster_rpc::SamplingConfig>,
     pub clear_cache: bool,
 }
 
@@ -206,7 +200,6 @@ impl SearchInfos {
             use_cache: self.use_cache,
             histogram_interval: self.histogram_interval,
             is_analyze: self.is_analyze,
-            sampling_config: self.sampling_config.clone(),
             clear_cache: self.clear_cache,
         }
     }
@@ -253,7 +246,6 @@ mod tests {
             HashMap::new(),
             false,
             opentelemetry::Context::new(),
-            None,
         );
         let info = nodes.get_remote_node(&TableReference::from("logs"));
         assert_eq!(info.search_infos.start_time, 1_700_000_017_000_000);
@@ -274,7 +266,6 @@ mod tests {
                 HashMap::new(),
                 false,
                 opentelemetry::Context::new(),
-                None,
             );
             let info = nodes.get_remote_node(&TableReference::from("logs"));
             assert_eq!(info.index_info.use_index, use_index);
@@ -360,7 +351,6 @@ mod tests {
             HashMap::new(),
             false,
             opentelemetry::Context::new(),
-            None,
         );
         let node = nodes.get_remote_node(&TableReference::from("app"));
         assert_eq!(node.get_flight_search_request(0).raw_streams, ["logs/app"]);
