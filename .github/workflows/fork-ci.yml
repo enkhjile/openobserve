@@ -206,3 +206,27 @@ jobs:
           npm run dev -- --host 127.0.0.1 --port 4173 --strictPort > "$RUNNER_TEMP/vite.log" 2>&1 &
           timeout 120 bash -c 'until curl -sf -o /dev/null http://127.0.0.1:4173/web/; do sleep 2; done' || { cat "$RUNNER_TEMP/vite.log"; exit 1; }
           npx cypress run --e2e --spec "$(IFS=,; echo "${specs[*]}")" --config baseUrl=http://127.0.0.1:4173,supportFile=false
+
+  # Upstream's commits are public already and its tests hold fake keys, so only this fork's are scanned.
+  gitleaks:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks:v8.30.1
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan commits upstream does not have
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch -q --no-tags https://github.com/openobserve/openobserve.git main
+          upstream=$(git rev-parse FETCH_HEAD)
+          echo "Scanning: $PR_BASE..$PR_HEAD, excluding upstream ${upstream:0:10}"
+          docker run --rm -v "$PWD:/repo" -w /repo "$GITLEAKS_IMAGE" \
+            git --redact --verbose --no-banner --exit-code 1 \
+            --log-opts="--no-merges $PR_BASE..$PR_HEAD ^$upstream" .

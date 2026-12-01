@@ -86,7 +86,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      KEEP: fork-ci.yml upstream-sync.yml fork-release.yml gitleaks.yml
+      KEEP: fork-ci.yml upstream-sync.yml fork-release.yml
     steps:
       # A new PR's workflow runs appear a few seconds after it opens.
       - if: needs.sync.result == 'success'

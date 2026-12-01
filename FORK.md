@@ -10,11 +10,11 @@ An independent build of [OpenObserve](https://github.com/openobserve/openobserve
 
 ## CI
 
-Upstream workflows need runners only upstream has, so `upstream-sync.yml` disables every workflow outside its `KEEP` list, including ones a sync brings in. Of upstream's workflows only `gitleaks` is kept; to run another, add its file name to `KEEP` and `gh workflow enable` it.
+Upstream workflows need runners only upstream has, so `upstream-sync.yml` disables every workflow outside its `KEEP` list, including ones a sync brings in. None of upstream's workflows is kept; to run one, add its file name to `KEEP` and `gh workflow enable` it.
 
 | Workflow | Runs | Does |
 | --- | --- | --- |
-| `fork-ci.yml` | Every pull request and push to `main`, for the areas the change touches | Rust fmt, clippy and the workspace tests; web format, lint, unit tests and Cypress specs |
+| `fork-ci.yml` | Every pull request and push to `main`, for the areas the change touches | Rust fmt, clippy and the workspace tests; web format, lint, unit tests and Cypress specs; on pull requests, gitleaks over the commits upstream does not have |
 | `upstream-sync.yml` | Mondays 03:17 UTC, on demand, and on push to `main` | Merges upstream `main` into the `sync/upstream` pull request (not on push), and disables workflows outside `KEEP` |
 | `fork-release.yml` | Every pushed `v*` tag, and on demand for an existing tag | Builds `deploy/build/Dockerfile` and pushes it to `ghcr.io/<owner>/openobserve` |
 
