@@ -72,14 +72,9 @@ pub(crate) async fn check_stream_permissions(
     stream_name: &str,
     user_id: &str,
 ) -> Option<Response> {
-    if infra::rbac::enabled()
-        && let Err(_) = infra::rbac::authorize_user(
-            user_id,
-            org_id,
-            infra::rbac::Action::Query,
-            infra::rbac::Resource::stream("traces", stream_name),
-        )
+    if infra::rbac::authorize_trace_query(user_id, org_id, stream_name)
         .await
+        .is_err()
     {
         return Some(MetaHttpResponse::forbidden(
             "Access denied by organization RBAC policy",
@@ -158,15 +153,12 @@ pub(crate) async fn check_sql_permissions(
 pub async fn traces_write(
     Path(org_id): Path<String>,
     Headers(user_email): Headers<UserEmail>,
-    principal: Option<axum::Extension<config::meta::user::OrgIngestionPrincipal>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let process_time = get_process_time();
 
-    let user = principal
-        .map(|axum::Extension(p)| ingestion_common::IngestUser::OrgToken(p))
-        .unwrap_or_else(|| ingestion_common::IngestUser::from_user_email(&user_email.user_id));
+    let user = ingestion_common::IngestUser::from_user_email(&user_email.user_id);
 
     let cfg = get_config();
     let content_type = headers
@@ -530,7 +522,6 @@ mod tests {
             Headers(UserEmail {
                 user_id: "a@a.com".to_string(),
             }),
-            None,
             headers,
             Bytes::from_static(body),
         )

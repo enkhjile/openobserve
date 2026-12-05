@@ -87,22 +87,7 @@ pub async fn search(
     timeout: i64,
     is_super_cluster: bool,
 ) -> Result<SearchResponse> {
-    let rbac_subject = if infra::rbac::enabled() {
-        if req.query_exemplars
-            || req.search_type == Some(config::meta::search::SearchEventType::Download)
-        {
-            return Err(crate::rbac::denied(
-                "Metrics operation requires a scoped adapter",
-            ));
-        }
-        let subject = infra::rbac::user_subject(user_email)
-            .await
-            .map_err(crate::rbac::denied)?;
-        crate::rbac::authorize(Some(&subject), org_id, &req.query).await?;
-        Some(subject)
-    } else {
-        None
-    };
+    let rbac_subject = crate::rbac::search_subject(org_id, req, user_email).await?;
     let trace_id = search_service::leader_trace_id(trace_id);
     let trace_id = trace_id.as_str();
     // callers such as Grafana share one trace_id across concurrent requests

@@ -831,25 +831,18 @@ pub async fn handle_otlp_request(
         Some(name) => format_stream_name(name.to_string()),
         None => "default".to_owned(),
     };
+    let user = crate::pipeline::rbac::verified_user(user);
     let stream_param = StreamParams::new(org_id, &traces_stream_name, StreamType::Traces);
     let executable_pipelines =
         crate::ingestion::get_stream_executable_pipelines(&stream_param).await;
-    if infra::rbac::enabled() {
-        let resources = [infra::rbac::Resource::stream("traces", &traces_stream_name)];
-        let allowed = crate::pipeline::rbac::authorize_ingest(org_id, &user, &resources).await;
-        let has_pipeline =
-            infra::pipeline::execution::has_enabled_source(org_id, &traces_stream_name, "traces")
-                .await;
-        if allowed.is_err()
-            || !has_pipeline.is_ok_and(|present| !present)
-            || !executable_pipelines.is_empty()
-        {
-            return Ok(otlp_rejection_response(
-                req_type,
-                http::StatusCode::FORBIDDEN,
-                "Trace destination denied or pipeline lacks scoped execution",
-            ));
-        }
+    if crate::pipeline::rbac::trace_write_denied(&stream_param, &user, &executable_pipelines).await
+    {
+        let denied = "Trace destination denied or pipeline lacks scoped execution";
+        return Ok(otlp_rejection_response(
+            req_type,
+            http::StatusCode::FORBIDDEN,
+            denied,
+        ));
     }
 
     // before anything that writes for the stream, so one that cannot be stored is never created

@@ -45,7 +45,7 @@ use crate::{
     request::logs::otlp_utf8::sanitize_invalid_utf8,
     service::{
         ingestion::get_thread_id,
-        logs::{self, otlp::handle_request_as},
+        logs::{self, otlp::handle_request},
     },
 };
 
@@ -211,7 +211,6 @@ pub async fn bulk(
 pub async fn multi(
     Path((org_id, stream_name)): Path<(String, String)>,
     Headers(user_email): Headers<UserEmail>,
-    principal: Option<axum::Extension<config::meta::user::OrgIngestionPrincipal>>,
     body: Bytes,
 ) -> Response {
     let user_email = &user_email.user_id;
@@ -230,9 +229,7 @@ pub async fn multi(
         &org_id,
         &stream_name,
         IngestionRequest::Multi(body),
-        principal
-            .map(|axum::Extension(p)| IngestUser::OrgToken(p))
-            .unwrap_or_else(|| IngestUser::from_user_email(user_email.clone())),
+        IngestUser::from_user_email(user_email.clone()),
         None,
         false,
     )
@@ -300,7 +297,6 @@ pub async fn multi(
 pub async fn json(
     Path((org_id, stream_name)): Path<(String, String)>,
     Headers(user_email): Headers<UserEmail>,
-    principal: Option<axum::Extension<config::meta::user::OrgIngestionPrincipal>>,
     body: Bytes,
 ) -> Response {
     let user_email = &user_email.user_id;
@@ -319,9 +315,7 @@ pub async fn json(
         &org_id,
         &stream_name,
         IngestionRequest::JSON(body),
-        principal
-            .map(|axum::Extension(p)| IngestUser::OrgToken(p))
-            .unwrap_or_else(|| IngestUser::from_user_email(user_email.clone())),
+        IngestUser::from_user_email(user_email.clone()),
         None,
         false,
     )
@@ -549,7 +543,6 @@ pub async fn handle_gcp_request(
 pub async fn otlp_logs_write(
     Path(org_id): Path<String>,
     Headers(user_email): Headers<UserEmail>,
-    principal: Option<axum::Extension<config::meta::user::OrgIngestionPrincipal>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -634,13 +627,12 @@ pub async fn otlp_logs_write(
         }
     };
 
-    match handle_request_as(
+    match handle_request(
         thread_id,
         &org_id,
         request,
         in_stream_name,
         user_email,
-        principal.as_ref().map(|axum::Extension(p)| p),
         request_type,
     )
     .await
@@ -659,12 +651,7 @@ pub async fn otlp_logs_write(
                 ref denied if infra::rbac::is_denied(denied) => StatusCode::FORBIDDEN,
                 _ => StatusCode::BAD_REQUEST,
             };
-            let message = if infra::rbac::is_denied(&e) {
-                "Access denied by organization RBAC policy".to_string()
-            } else {
-                e.to_string()
-            };
-            otlp_rejection_response(request_type, status, message)
+            otlp_rejection_response(request_type, status, infra::rbac::public_message(&e))
         }
     }
 }
@@ -758,7 +745,6 @@ mod tests {
             Headers(UserEmail {
                 user_id: "a@a.com".to_string(),
             }),
-            None,
             headers,
             Bytes::from_static(body),
         )

@@ -40,14 +40,19 @@ fn every_endpoint_keeps_its_reviewed_rbac_disposition() {
             )
         })
         .collect();
-    // The OIDC router is merged from its own file, which the route parser does not read.
+    // The OIDC and RBAC routers are merged from their own files, which the route parser does not
+    // read.
     let oidc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/oidc.rs"));
-    for line in oidc
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.starts_with(".route(\""))
-    {
-        let path = format!("/auth{}", line.split('"').nth(1).unwrap());
+    let rbac = include_str!("../rbac.rs");
+    let external = [("/auth", oidc), ("/api", rbac)];
+    for (prefix, line) in external.iter().flat_map(|(prefix, source)| {
+        source
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with(".route(\""))
+            .map(move |line| (prefix, line))
+    }) {
+        let path = format!("{prefix}{}", line.split('"').nth(1).unwrap());
         for method in ["get", "post", "put", "delete", "patch"] {
             if line.contains(&format!("{method}(")) {
                 let method = method.to_uppercase();

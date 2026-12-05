@@ -47,12 +47,12 @@ use infra::cluster;
 use openobserve_api_ingest::request::datadog::DATADOG_MAX_BODY_BYTES;
 use openobserve_api_management::request::public_dashboards;
 
+use crate::handler::http::router::rbac;
+
 mod hec;
 
 pub use hec::is_splunk_collector_route;
 use hec::{splunk_payload_too_large, splunk_server_busy};
-
-pub(crate) const RBAC_FORWARD_PREFIX: &str = "/internal/rbac/v1";
 
 /// Seconds a viewer waits after the router found no querier for a public dashboard read.
 const PUBLIC_RETRY_AFTER_SECS: &str = "5";
@@ -80,7 +80,7 @@ impl ProxyTarget {
     fn new(path: &str, node: &Node) -> Self {
         ProxyTarget {
             path: path.to_string(),
-            full_url: format!("{}{}", node.http_addr, forwarded_path(path)),
+            full_url: format!("{}{}", node.http_addr, rbac::forwarded_path(path)),
             node_addr: node
                 .http_addr
                 .replace("http://", "")
@@ -178,19 +178,6 @@ async fn route(req: Request, path: String, public_slug: Option<String>) -> Respo
     }
 }
 
-fn forwarded_path(path: &str) -> String {
-    if !infra::rbac::enabled() {
-        return path.to_owned();
-    }
-    let base = get_config()
-        .common
-        .base_uri
-        .trim_end_matches('/')
-        .to_owned();
-    let path = path.strip_prefix(&base).unwrap_or(path);
-    format!("{base}{RBAC_FORWARD_PREFIX}{path}")
-}
-
 fn resource_search_org<'a>(path: &'a str, base_uri: &str) -> Option<&'a str> {
     let path = path.strip_prefix(base_uri).unwrap_or(path);
     let parts = extract_path_without_query(path)
@@ -232,13 +219,10 @@ async fn resolve_candidates(path: &str, base_uri: &str) -> Result<(String, Vec<N
     }
 
     let nodes = order_nodes(nodes);
-    // RBAC's forwarding mount already sees the base removed; upstream's path keeps it.
-    let proxied = if infra::rbac::enabled() {
-        api_path
-    } else {
-        path
-    };
-    Ok((format!("{base_uri}{proxied}"), nodes))
+    Ok((
+        format!("{base_uri}{}", rbac::proxied_path(api_path, path)),
+        nodes,
+    ))
 }
 
 /// Orders the candidate nodes so the preferred node (per dispatch strategy) is
@@ -940,11 +924,8 @@ async fn read_payload_bytes(req: Request, request_type: &str) -> Result<Bytes, R
 pub fn create_router_routes() -> axum::Router {
     use axum::routing::any;
 
-    if infra::rbac::enabled() {
-        return axum::Router::new().nest(
-            "/api",
-            crate::handler::http::router::rbac_proxy_service_routes(),
-        );
+    if let Some(router) = rbac::router_routes() {
+        return router;
     }
     axum::Router::new()
         .route("/config", any(dispatch))

@@ -26,7 +26,7 @@ use config::meta::{
 };
 use tower::ServiceExt;
 
-use super::rbac;
+use super::super::rbac;
 
 const PASSWORD: &str = "Router-fixture-only!123";
 
@@ -55,7 +55,7 @@ async fn rbac_router_forwards_scoped_requests_only_to_enforcing_mount() {
         return;
     }
     seed_identities().await;
-    let backend = super::create_app_router(|_| Router::new());
+    let backend = super::super::create_app_router(|_| Router::new());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, backend).await.unwrap() });
@@ -198,7 +198,7 @@ async fn request(method: &str, path: &str, email: Option<&str>) -> axum::respons
     let app = Router::new()
         .nest("/o2", crate::router::http::create_router_routes())
         .layer(middleware::from_fn(rbac::route_gate))
-        .layer(super::cors_layer());
+        .layer(super::super::cors_layer());
     let mut request = Request::builder().method(method).uri(path);
     if let Some(email) = email {
         request = request.header(
@@ -272,7 +272,7 @@ async fn rbac_cors_preflight_never_executes_protected_handler() {
         .layer(middleware::from_fn(|request, next| {
             rbac::gate(true, request, next)
         }))
-        .layer(super::cors_layer());
+        .layer(super::super::cors_layer());
     let origin = url::Url::parse(&config::get_config().common.web_url)
         .unwrap()
         .origin()
@@ -334,7 +334,7 @@ async fn rbac_forwarding_rejects_disabled_data_node() {
         std::fs::remove_dir_all(dir).unwrap();
         return;
     }
-    let app = super::create_app_router(|_| Router::new()).layer(middleware::from_fn(
+    let app = super::super::create_app_router(|_| Router::new()).layer(middleware::from_fn(
         |request: Request, next: axum::middleware::Next| async move {
             assert!(
                 request

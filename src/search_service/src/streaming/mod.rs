@@ -97,19 +97,7 @@ pub async fn process_search_stream_request(
     is_multi_stream_search: bool,
     extract_patterns: bool,
 ) {
-    let search = &req.query;
-    let rbac = ::search::rbac::authorize_search(
-        &search.sql,
-        &org_id,
-        stream_type,
-        &user_id,
-        req.search_type,
-        search.query_fn.is_some(),
-    );
-    if let Err(denial) = rbac.await {
-        if let Err(error) = sender.send(Err(denial)).await {
-            log::debug!("RBAC denial receiver closed: {error}");
-        }
+    if crate::rbac::stream_denied(&req, &org_id, stream_type, &user_id, &sender).await {
         return;
     }
     log::info!(

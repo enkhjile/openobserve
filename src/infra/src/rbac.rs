@@ -72,6 +72,15 @@ pub fn is_denied(error: &crate::errors::Error) -> bool {
     )
 }
 
+/// The text a client sees for `error`; a denial never reveals which check failed.
+pub fn public_message(error: &crate::errors::Error) -> String {
+    if is_denied(error) {
+        "Access denied by organization RBAC policy".to_string()
+    } else {
+        error.to_string()
+    }
+}
+
 pub async fn user_subject(email: &str) -> Result<String> {
     get_id_by_email_with(db::get_orm_client_rw().await, email)
         .await?
@@ -150,6 +159,17 @@ pub async fn authorize_user(
     }
     let subject = user_subject(email).await?;
     authorize_subject(&subject, organization, action, resource).await
+}
+
+/// Query on a trace stream, the grant every trace read helper needs.
+pub async fn authorize_trace_query(email: &str, organization: &str, stream: &str) -> Result<()> {
+    authorize_user(
+        email,
+        organization,
+        Action::Query,
+        Resource::stream("traces", stream),
+    )
+    .await
 }
 
 pub async fn authorize_subject(

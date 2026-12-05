@@ -89,6 +89,7 @@ use crate::{
             render::slack as slack_render,
             send::{self, org_member_email},
         },
+        rbac::RunAsExecutionSubject,
     },
     auth::is_ofga_unsupported,
     common::{infra::config::ORGANIZATIONS, meta::authz::Authz, utils::ssrf_guard::SsrfGuard},
@@ -3007,9 +3008,7 @@ impl AlertExt for Alert {
         (start_time, end_time): (Option<i64>, i64),
         trace_id: Option<String>,
     ) -> Result<TriggerEvalResults, anyhow::Error> {
-        if infra::rbac::enabled() {
-            super::rbac::authorize_execution(self).await?;
-        }
+        super::rbac::authorize_evaluation(self).await?;
         if self.is_real_time {
             self.query_condition.evaluate_realtime(row).await
         } else if self.query_condition.query_type == config::meta::alerts::QueryType::Slo {
@@ -3035,8 +3034,8 @@ impl AlertExt for Alert {
                     Some(SearchEventType::Alerts),
                     Some(search_event_ctx),
                     trace_id,
-                    self.execution_subject.as_deref(),
                 )
+                .run_as_execution_subject(self)
                 .await
         }
     }
@@ -3054,15 +3053,7 @@ impl AlertExt for Alert {
         skip_destinations: &[String],
         episode_id: Option<String>,
     ) -> Result<NotificationOutcome, AlertError> {
-        let scoped_sources = if infra::rbac::enabled() {
-            Some(
-                super::rbac::authorize_execution(self)
-                    .await
-                    .map_err(|_| AlertError::PermissionDenied)?,
-            )
-        } else {
-            None
-        };
+        let scoped = super::rbac::notification_sources(self).await?;
         // A deleted alert-level template must not fail a send that has nothing to dispatch.
         if self.destinations.is_empty()
             && (!cfg!(feature = "enterprise") || self.workflows.is_empty())
@@ -3130,29 +3121,7 @@ impl AlertExt for Alert {
                 no_of_skipped += 1;
                 continue;
             }
-            let resolved = if let Some(sources) = &scoped_sources {
-                let approved = infra::rbac::authorized_alert_destination_with_template(
-                    self.execution_subject
-                        .as_deref()
-                        .ok_or(AlertError::PermissionDenied)?,
-                    &self.org_id,
-                    sources,
-                    dest_name,
-                )
-                .await
-                .map_err(|_| AlertError::PermissionDenied)?;
-                if !approved
-                    .1
-                    .as_ref()
-                    .is_some_and(|template| template.kind == TemplateKind::Custom)
-                {
-                    return Err(AlertError::PermissionDenied);
-                }
-                Ok(approved)
-            } else {
-                destinations::get_with_template(&self.org_id, dest_name).await
-            };
-            match resolved {
+            match super::rbac::resolve_destination(self, &scoped, dest_name).await? {
                 Ok((dest, dest_template)) => match dest.module {
                     Module::Alert {
                         destination_type, ..
@@ -3557,9 +3526,7 @@ pub async fn send_recovery_notification(
     alert: &Alert,
     event: &config::meta::alerts::recovery::RecoveryEvent,
 ) -> Result<(), AlertError> {
-    if infra::rbac::enabled() {
-        return Err(AlertError::PermissionDenied);
-    }
+    super::rbac::deny_unscoped()?;
     let rows: Vec<Map<String, Value>> = Vec::new();
     let mut ctx = build_send_context(
         alert,
@@ -3740,31 +3707,8 @@ async fn send_to_destination(
     template: &Template,
     ctx: &mut NotificationContext,
 ) -> Result<String, anyhow::Error> {
-    if infra::rbac::enabled() {
-        let sources = super::rbac::authorize_execution(alert).await?;
-        let (current, current_template) = infra::rbac::authorized_alert_destination_with_template(
-            alert
-                .execution_subject
-                .as_deref()
-                .ok_or(AlertError::PermissionDenied)?,
-            &alert.org_id,
-            &sources,
-            destination_name,
-        )
+    super::rbac::recheck_dispatch(alert, destination_name, destination_id, dest_type, template)
         .await?;
-        let Module::Alert {
-            destination_type, ..
-        } = current.module
-        else {
-            return Err(AlertError::PermissionDenied.into());
-        };
-        anyhow::ensure!(
-            current.id.map(|id| id.to_string()).as_deref() == Some(destination_id)
-                && serde_json::to_value(&destination_type)? == serde_json::to_value(dest_type)?
-                && serde_json::to_value(current_template)? == serde_json::to_value(Some(template))?,
-            "Destination approval changed before dispatch"
-        );
-    }
     if matches!(dest_type, DestinationType::SlackApp(_)) {
         ctx.metadata.clear();
         let alert_id = alert.id.map(|id| id.to_string());

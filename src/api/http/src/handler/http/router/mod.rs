@@ -22,10 +22,7 @@ mod one_ack_tests;
 pub mod openapi;
 #[cfg(test)]
 mod openapi_coverage;
-mod rbac;
-mod rbac_destinations;
-#[cfg(test)]
-mod rbac_forwarding_tests;
+pub(crate) mod rbac;
 #[cfg(test)]
 mod search_gate_tests;
 
@@ -392,15 +389,7 @@ pub async fn auth_middleware(request: Request, next: Next) -> Response {
         return denied;
     }
 
-    if let Err(response) = rbac::authorize(
-        &mut parts,
-        &auth_info.auth,
-        &mut result.user_email,
-        result.user_role.is_some(),
-        result.token_name.as_deref(),
-    )
-    .await
-    {
+    if let Err(response) = rbac::authorize(&mut parts, &auth_info.auth, &mut result).await {
         return response;
     }
 
@@ -423,10 +412,7 @@ pub async fn auth_middleware(request: Request, next: Next) -> Response {
         parts.extensions.insert(caller);
     }
 
-    let response = next.run(Request::from_parts(parts, body));
-    let mut response = infra::rbac::caller::scope_user(&result.user_email, response)
-        .await
-        .unwrap_or_else(|_| StatusCode::FORBIDDEN.into_response());
+    let mut response = rbac::run(Request::from_parts(parts, body), next).await;
     if let Some(token_name) = result.token_name {
         response.extensions_mut().insert(
             openobserve_core::ingestion::rejections::RejectionTokenName(token_name),
@@ -1383,13 +1369,7 @@ fn service_route_table() -> Router {
     // Full UI configuration — authenticated counterpart of the unauthenticated
     // `/config` bootstrap in config_routes()
     router = router.route("/{org_id}/config", get(status::zo_config));
-    router = router
-        .route("/{org_id}/rbac/me", get(rbac::me))
-        .route("/{org_id}/rbac/destinations", put(rbac_destinations::put))
-        .route("/{org_id}/rbac/destinations/available", post(rbac_destinations::available))
-        .route("/{org_id}/rbac/subjects", get(rbac::subjects))
-        .route("/{org_id}/rbac/policy", get(rbac::get_policy).put(rbac::put_policy))
-        .route("/{org_id}/rbac/bootstrap", post(rbac::bootstrap));
+    router = router.merge(rbac::routes());
     router = router.route("/{org_id}/resources/_search", get(resources::search));
     // Users
     // Reading one member returns their lockout counters, which only an enterprise build has.
@@ -2613,18 +2593,6 @@ pub fn service_routes() -> Router {
     with_service_layers(service_route_table())
 }
 
-pub(crate) fn rbac_proxy_service_routes() -> Router {
-    with_service_layers(service_route_table().layer(middleware::from_fn(
-        |mut request: Request, _next: Next| async move {
-            if let Some(original) = request.extensions().get::<axum::extract::OriginalUri>() {
-                let uri = original.0.clone();
-                *request.uri_mut() = uri;
-            }
-            crate::router::http::dispatch(request).await
-        },
-    )))
-}
-
 /// Downtimes routes; the literal segments stay before the {downtime_id} catch-all.
 #[rustfmt::skip]
 pub fn downtime_routes() -> Router {
@@ -3279,21 +3247,14 @@ pub fn create_app_router(ui_routes: fn(&str) -> Router) -> Router {
 
 /// Every route a non-router node serves itself, without the UI.
 fn local_routes() -> Router {
-    let router = Router::new()
+    Router::new()
         .merge(basic_routes())
         .merge(splunk_collector_routes())
         .nest("/config", config_routes())
         .nest("/api", service_routes())
         .merge(other_service_routes())
-        .merge(proxy_routes(true));
-    if infra::rbac::enabled() {
-        router.nest(
-            "/internal/rbac/v1/api",
-            service_routes().layer(middleware::from_fn(rbac::require_enabled_forwarding)),
-        )
-    } else {
-        router
-    }
+        .merge(proxy_routes(true))
+        .merge(rbac::forwarding_routes())
 }
 
 /// Root-only node management routes, before the authentication layers `basic_routes` adds.

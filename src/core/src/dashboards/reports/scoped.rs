@@ -13,6 +13,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+use std::{borrow::Cow, future::Future};
+
 use anyhow::{Context, Result, ensure};
 use config::meta::{
     dashboards::{
@@ -23,9 +25,13 @@ use config::meta::{
     search::SearchEventType,
 };
 use infra::rbac::{Action, Resource, ResourceKind, Role};
+use sea_orm::DatabaseConnection;
 
+use super::SendReportError;
+
+/// What a scoped report was authorized to render and deliver.
 #[derive(Clone)]
-pub(super) struct Scope {
+pub struct Scope {
     pub policy_version: u64,
     pub organization: String,
     pub author: String,
@@ -100,6 +106,55 @@ pub async fn bind(report: &mut Report, email: &str, folder: &str) -> Result<()> 
     });
     snapshot(report).await?;
     Ok(())
+}
+
+/// Scoped reads use the primary, so an authorization never trusts a lagging replica.
+pub(super) async fn read_client(
+    replica: impl Future<Output = &'static DatabaseConnection>,
+) -> &'static DatabaseConnection {
+    if infra::rbac::enabled() {
+        return infra::db::get_orm_client_rw().await;
+    }
+    replica.await
+}
+
+/// The scope a send renders under; a refusal answers 403 instead of recording a failed run.
+pub(super) async fn authorize_send(report: &Report) -> Result<Option<Scope>, SendReportError> {
+    if !infra::rbac::enabled() {
+        return Ok(None);
+    }
+    let scope = authorize(report)
+        .await
+        .map_err(|_| SendReportError::AuthorizationDenied)?;
+    Ok(Some(scope))
+}
+
+/// The report and dashboard link a send delivers: under RBAC, rechecked, escaped, and addressed
+/// only to the approved recipients.
+pub(super) async fn approve<'a>(
+    report: &'a Report,
+    scope: Option<&Scope>,
+    (_, link, partial): &(Vec<u8>, String, bool),
+) -> Result<(Cow<'a, Report>, String), SendReportError> {
+    let Some(scope) = scope else {
+        return Ok((Cow::Borrowed(report), link.clone()));
+    };
+    if *partial {
+        return Err(SendReportError::AuthorizationDenied);
+    }
+    recheck(report, scope)
+        .await
+        .map_err(|_| SendReportError::AuthorizationDenied)?;
+    let mut approved = report.clone();
+    approved.message = crate::alerts::notifications::render::markdown::escape_html(&report.message);
+    approved.destinations = scope
+        .recipients
+        .iter()
+        .cloned()
+        .map(ReportDestination::Email)
+        .collect();
+    let link = crate::alerts::notifications::render::markdown::escape_html(link);
+    Ok((Cow::Owned(approved), link))
 }
 
 pub(super) async fn authorize(report: &Report) -> Result<Scope> {

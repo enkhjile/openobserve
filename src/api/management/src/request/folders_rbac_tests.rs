@@ -30,19 +30,22 @@ const ROOT: &str = "root@folders.test";
 const EDITOR: &str = "editor@folders.test";
 
 fn app() -> Router {
-    use crate::request::dashboards::{create_dashboard, move_dashboards};
+    use crate::request::{
+        dashboards::{create_dashboard, move_dashboards},
+        folders::{create_folder, get_folder, get_folder_by_name, list_folders},
+    };
     Router::new()
         .route(
             "/v2/{org_id}/folders/{folder_type}",
-            get(super::list_folders).post(super::create_folder),
+            get(list_folders).post(create_folder),
         )
         .route(
             "/v2/{org_id}/folders/{folder_type}/{folder_id}",
-            get(super::get_folder),
+            get(get_folder),
         )
         .route(
             "/v2/{org_id}/folders/{folder_type}/name/{folder_name}",
-            get(super::get_folder_by_name),
+            get(get_folder_by_name),
         )
         .route("/{org_id}/dashboards", post(create_dashboard))
         .route("/{org_id}/dashboards/move", patch(move_dashboards))
@@ -161,8 +164,7 @@ async fn fixture() {
 async fn rbac_folders_show_only_folders_with_readable_objects() {
     if std::env::var_os("O2_FOLDERS_RBAC_CHILD").is_none() {
         let directory = std::env::temp_dir().join(format!("folders-rbac-{}", config::ider::uuid()));
-        let test =
-            "request::folders::rbac_tests::rbac_folders_show_only_folders_with_readable_objects";
+        let test = "rbac::folders_tests::rbac_folders_show_only_folders_with_readable_objects";
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test, "--nocapture"])
             .env("O2_FOLDERS_RBAC_CHILD", "1")

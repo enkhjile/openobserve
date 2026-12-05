@@ -302,7 +302,6 @@ pub async fn search_multi(
     if rbac.await.is_err() {
         return MetaHttpResponse::forbidden("Batch search access denied");
     }
-
     let queries_len = queries.len();
     let mut vrl_stream_name = "".to_string();
     let mut sqls = vec![];
@@ -825,17 +824,8 @@ pub async fn _search_partition_multi(
         return MetaHttpResponse::bad_request(e);
     }
 
-    if ::search::rbac::authorize_batch(
-        req.sql.iter().map(String::as_str),
-        &org_id,
-        stream_type,
-        Some(user_id),
-        None,
-        req.query_fn.is_some(),
-    )
-    .await
-    .is_err()
-    {
+    let rbac = ::search::rbac::authorize_partition_multi(&req, &org_id, stream_type, user_id);
+    if rbac.await.is_err() {
         return MetaHttpResponse::forbidden("Batch search access denied");
     }
 

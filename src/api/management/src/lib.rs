@@ -38,4 +38,5 @@ const _: () = assert!(
 );
 
 pub mod models;
+pub mod rbac;
 pub mod request;

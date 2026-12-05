@@ -140,6 +140,33 @@ pub async fn authorize_multi(
     .await
 }
 
+/// Authorizes every query of a partition request against one policy snapshot.
+pub async fn authorize_partition_multi(
+    req: &config::meta::search::MultiSearchPartitionRequest,
+    org: &str,
+    stream_type: StreamType,
+    user: &str,
+) -> Result<()> {
+    authorize_batch(
+        req.sql.iter().map(String::as_str),
+        org,
+        stream_type,
+        Some(user),
+        None,
+        req.query_fn.is_some(),
+    )
+    .await
+}
+
+/// Whether `user` may query the named stream. Callers check it before reading the stream's
+/// schema, whose missing-field reply would reveal the stream's fields.
+pub async fn can_query(user: &str, org: &str, stream_type: StreamType, stream: &str) -> bool {
+    let stream = infra::rbac::Resource::stream(stream_type.as_str(), stream);
+    infra::rbac::authorize_user(user, org, infra::rbac::Action::Query, stream)
+        .await
+        .is_ok()
+}
+
 /// Authorizes `sql` for the caller of the current task; outside any caller scope this denies.
 pub async fn authorize_current(
     sql: &str,
@@ -227,7 +254,9 @@ async fn authorize_statements<'a>(
 
 /// Checks the text the search will run, which can differ from the request's own SQL.
 fn executed_sources(sql: &str, forbidden: &[String]) -> Result<Vec<TableReference>> {
-    let sql = crate::sql::executed_sql(sql);
+    // The same rewrite `Sql::new` applies before it resolves streams.
+    let sql = config::utils::query_select_utils::replace_o2_custom_patterns(sql)
+        .unwrap_or_else(|_| sql.to_owned());
     reject_custom_functions(&sql, forbidden)?;
     checked_sources(&sql)
 }

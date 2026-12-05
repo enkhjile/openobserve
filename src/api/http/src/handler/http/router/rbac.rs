@@ -13,17 +13,30 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+#[path = "rbac_destinations.rs"]
+mod destinations;
+#[cfg(test)]
+#[path = "rbac_forwarding_tests.rs"]
+mod forwarding_tests;
+
 use axum::{
-    Json,
-    extract::{FromRequestParts, MatchedPath, Path, RawPathParams, Request},
+    Json, Router,
+    extract::{FromRequestParts, MatchedPath, OriginalUri, Path, RawPathParams, Request},
     http::{Method, StatusCode, request::Parts},
-    middleware::Next,
+    middleware::{self, Next},
     response::{IntoResponse, Response},
+    routing::{get, post, put},
 };
 use config::meta::user::OrgIngestionPrincipal;
-use infra::rbac::{self, Action, Resource, ResourceKind};
-use openobserve_api_common::auth::validator::AuthError;
+use infra::rbac::{
+    self, Action, Resource, ResourceKind,
+    caller::{self, Caller},
+};
+use openobserve_api_common::auth::validator::{AuthError, AuthValidationResult};
 use serde::Deserialize;
+
+/// Data nodes serve a router's forwarded requests under this prefix, and only with RBAC on.
+pub(crate) const FORWARD_PREFIX: &str = "/internal/rbac/v1";
 
 /// The ingestion routes whose handlers authorize each destination for an org ingestion token.
 const TOKEN_INGEST_ROUTES: [&str; 6] = [
@@ -53,6 +66,55 @@ pub(super) struct VerifiedUser(pub String);
 pub(super) struct PolicyUpdate {
     expected_version: u64,
     grants: Vec<rbac::Grant>,
+}
+
+/// The RBAC management API, mounted with the other `/api` service routes.
+pub(super) fn routes() -> Router {
+    Router::new()
+        .route("/{org_id}/rbac/me", get(me))
+        .route("/{org_id}/rbac/destinations", put(destinations::put))
+        .route(
+            "/{org_id}/rbac/destinations/available",
+            post(destinations::available),
+        )
+        .route("/{org_id}/rbac/subjects", get(subjects))
+        .route("/{org_id}/rbac/policy", get(get_policy).put(put_policy))
+        .route("/{org_id}/rbac/bootstrap", post(bootstrap))
+}
+
+/// The service routes again under [`FORWARD_PREFIX`], on enforcing data nodes only.
+pub(super) fn forwarding_routes() -> Router {
+    if !rbac::enabled() {
+        return Router::new();
+    }
+    Router::new().nest(
+        "/internal/rbac/v1/api",
+        super::service_routes().layer(middleware::from_fn(require_enabled_forwarding)),
+    )
+}
+
+/// A router node's `/api` routes under RBAC: authorized here, then dispatched to a data node.
+pub(crate) fn router_routes() -> Option<Router> {
+    rbac::enabled().then(|| Router::new().nest("/api", proxy_service_routes()))
+}
+
+/// The data-node URL path for a proxied `path`, which keeps the base URI.
+pub(crate) fn forwarded_path(path: &str) -> String {
+    if !rbac::enabled() {
+        return path.to_owned();
+    }
+    let base = config::get_config()
+        .common
+        .base_uri
+        .trim_end_matches('/')
+        .to_owned();
+    let path = path.strip_prefix(&base).unwrap_or(path);
+    format!("{base}{FORWARD_PREFIX}{path}")
+}
+
+/// The forwarding mount already sees the base removed; upstream's proxied path keeps it.
+pub(crate) fn proxied_path<'a>(api_path: &'a str, path: &'a str) -> &'a str {
+    if rbac::enabled() { api_path } else { path }
 }
 
 pub(super) fn disposition(method: &str, path: &str) -> Disposition {
@@ -238,10 +300,11 @@ pub(super) async fn route_gate(request: Request, next: Next) -> Response {
 pub(super) async fn authorize(
     parts: &mut Parts,
     credential: &str,
-    email: &mut String,
-    has_user_role: bool,
-    token_name: Option<&str>,
+    result: &mut AuthValidationResult,
 ) -> Result<(), Response> {
+    let has_user_role = result.user_role.is_some();
+    let token_name = result.token_name.as_deref();
+    let email = &mut result.user_email;
     if !rbac::enabled() {
         parts.extensions.insert(VerifiedUser(email.clone()));
         return Ok(());
@@ -254,6 +317,23 @@ pub(super) async fn authorize(
         return Ok(());
     }
     authorize_enabled(parts, email, has_user_role).await
+}
+
+/// Runs the handler as the caller [`authorize`] verified, so deeper checks see that identity.
+pub(super) async fn run(request: Request, next: Next) -> Response {
+    let extensions = request.extensions();
+    let caller = match extensions.get::<OrgIngestionPrincipal>() {
+        Some(principal) => Caller::Token(principal.clone()),
+        None => Caller::User(
+            extensions
+                .get::<VerifiedUser>()
+                .map(|user| user.0.clone())
+                .unwrap_or_default(),
+        ),
+    };
+    caller::scope(caller, next.run(request))
+        .await
+        .unwrap_or_else(|_| StatusCode::FORBIDDEN.into_response())
 }
 
 pub(super) async fn me(
@@ -367,8 +447,7 @@ pub(super) fn canonical_route(path: &str) -> &str {
         path.strip_prefix(base.trim_end_matches('/'))
             .unwrap_or(path)
     };
-    path.strip_prefix(crate::router::http::RBAC_FORWARD_PREFIX)
-        .unwrap_or(path)
+    path.strip_prefix(FORWARD_PREFIX).unwrap_or(path)
 }
 
 pub(super) async fn gate(enabled: bool, request: Request, next: Next) -> Response {
@@ -489,6 +568,17 @@ async fn authorize_token(
     })
 }
 
+fn proxy_service_routes() -> Router {
+    let dispatch = |mut request: Request, _next: Next| async move {
+        if let Some(original) = request.extensions().get::<OriginalUri>() {
+            let uri = original.0.clone();
+            *request.uri_mut() = uri;
+        }
+        crate::router::http::dispatch(request).await
+    };
+    super::with_service_layers(super::service_route_table().layer(middleware::from_fn(dispatch)))
+}
+
 fn org_param(params: &RawPathParams) -> Result<&str, Response> {
     params
         .iter()
@@ -540,18 +630,17 @@ mod tests {
     async fn token_probe(request: Request) -> Response {
         let (mut parts, _) = request.into_parts();
         let credential = parts.headers["authorization"].to_str().unwrap().to_owned();
-        let mut email = "root@example.test".to_owned();
-        if let Err(response) = authorize(
-            &mut parts,
-            &credential,
-            &mut email,
-            false,
-            Some("collector"),
-        )
-        .await
-        {
+        let mut result = AuthValidationResult {
+            user_email: "root@example.test".to_owned(),
+            user_role: None,
+            is_internal_user: false,
+            token_name: Some("collector".to_owned()),
+            delegation: None,
+        };
+        if let Err(response) = authorize(&mut parts, &credential, &mut result).await {
             return response;
         }
+        let email = result.user_email;
         let principal = parts
             .extensions
             .get::<OrgIngestionPrincipal>()

@@ -70,15 +70,12 @@ use crate::{
 pub async fn json(
     Path(org_id): Path<String>,
     Headers(user_email): Headers<UserEmail>,
-    principal: Option<axum::Extension<config::meta::user::OrgIngestionPrincipal>>,
     body: Bytes,
 ) -> Response {
     // log start processing time
     let process_time = get_process_time();
 
-    let user = principal
-        .map(|axum::Extension(p)| IngestUser::OrgToken(p))
-        .unwrap_or_else(|| IngestUser::from_user_email(&user_email.user_id));
+    let user = IngestUser::from_user_email(&user_email.user_id);
 
     #[cfg(feature = "cloud")]
     if let Err(e) = check_ingestion_allowed(&org_id, StreamType::Metrics, None).await {

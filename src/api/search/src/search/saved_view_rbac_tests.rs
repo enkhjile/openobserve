@@ -41,7 +41,10 @@ async fn call(method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Valu
         .header("user_id", "viewer@example.com")
         .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
         .unwrap();
-    let resp = app().oneshot(req).await.unwrap();
+    let resp = infra::rbac::caller::scope_user("viewer@example.com", app().oneshot(req))
+        .await
+        .unwrap()
+        .unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
