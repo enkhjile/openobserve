@@ -55,13 +55,19 @@ pub(super) async fn validate_session(
     );
     let path = path.strip_suffix('/').unwrap_or(path);
     let Some(role) = oidc_role(&record, path, &req.method, is_root_user(&record.email)) else {
-        return Err(AuthError::RoleRefused("Not allowed".into()));
+        return Err(AuthError::RoleRefused {
+            user_email: record.email.clone(),
+            message: "Not allowed".to_string(),
+        });
     };
     check_and_create_org(&record.email, &req.method, path, req.route.as_deref()).await?;
     if !auth.bypass_check
         && !check_permissions(&record.email, auth.clone(), role.clone(), true).await
     {
-        return Err(AuthError::RoleRefused("Unauthorized Access".into()));
+        return Err(AuthError::RoleRefused {
+            user_email: record.email.clone(),
+            message: "Unauthorized Access".to_string(),
+        });
     }
     Ok(AuthValidationResult {
         user_email: record.email,
@@ -111,7 +117,7 @@ mod tests {
         let source = include_str!("oidc.rs");
         let (production, _) = source.split_once("\n#[cfg(test)]\nmod tests {").unwrap();
         let refusals: Vec<usize> = production
-            .match_indices("Err(AuthError::RoleRefused(")
+            .match_indices("Err(AuthError::RoleRefused {")
             .map(|(at, _)| at)
             .collect();
         assert_eq!(

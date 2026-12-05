@@ -961,6 +961,7 @@ export default defineComponent({
     // Listen for AI assistant dashboard mutations to auto-refresh the list
     const { on: onDashboardEvent, off: offDashboardEvent } = useAiDashboardEvents();
     const handleAiDashboardEvent = async (event: AiDashboardEvent) => {
+      if (event.type === "alerts_changed") return;
       const folderId = event.folderId || listFolderId.value;
       if (folderId) {
         // The AI agent just changed this folder, so refetch rather than serving
@@ -1110,7 +1111,8 @@ export default defineComponent({
         selectedIds.value = [];
         // A folder switch starts a new list (page 1 in table and URL alike); the landing run has no previous folder and is the Back restore, which keeps the page.
         const switching = previousFolder !== null;
-        const navigate = replaceFolderRoute ? router.replace : router.push;
+        // The landing stamp is not a user move, so it takes the entry the user arrived on instead of adding one.
+        const navigate = replaceFolderRoute || !switching ? router.replace : router.push;
         replaceFolderRoute = false;
         if (switching) currentPage.value = 1;
         const { page: _page, ...carriedQuery } = route.query;
