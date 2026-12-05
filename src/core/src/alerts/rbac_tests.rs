@@ -61,7 +61,6 @@ async fn rbac_rejects_alert_execution_without_scoped_identity() {
                 None,
                 None,
                 None,
-                None,
             )
             .await
             .is_err()

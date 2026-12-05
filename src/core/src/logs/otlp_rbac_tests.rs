@@ -14,6 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use super::*;
+use crate::pipeline::rbac::attributed_user;
 
 #[test]
 fn org_token_exports_are_attributed_to_the_verified_token_row() {
@@ -57,16 +58,18 @@ async fn rbac_rejects_a_credential_from_another_organization_before_writing() {
         org_id: "other-org".to_string(),
         token_id: "credential-id".to_string(),
     };
-    let err = super::handle_request_as(
+    let export = super::handle_request(
         0,
         "rbac-otlp-org",
         ExportLogsServiceRequest::default(),
         Some("api"),
         "collector@example.com",
-        Some(&principal),
         OtlpRequestType::Grpc,
-    )
-    .await
-    .unwrap_err();
+    );
+    let token = infra::rbac::caller::Caller::Token(principal);
+    let err = infra::rbac::caller::scope(token, export)
+        .await
+        .unwrap()
+        .unwrap_err();
     assert_eq!(err.http_status(), 403, "{err}");
 }

@@ -78,6 +78,7 @@ pub mod grpc_server;
 pub mod partition;
 pub mod query_range;
 pub mod raw_streams;
+pub mod rbac;
 #[cfg(feature = "enterprise")]
 pub mod search_jobs;
 pub mod searcher;
@@ -418,17 +419,7 @@ pub async fn search_multi(
             return Err(Error::Message(format!("decode sql error: {e:?}")));
         }
     }
-    ::search::rbac::authorize_batch(
-        queries.iter().map(|req| req.query.sql.as_str()),
-        org_id,
-        stream_type,
-        user_id.as_deref(),
-        multi_req.search_type,
-        multi_req.query_fn.is_some() || multi_req.sql.iter().any(|query| query.query_fn.is_some()),
-    )
-    .await
-    .map_err(|_| infra::rbac::denied("Batch search access denied"))?;
-
+    crate::rbac::authorize_multi(&queries, multi_req, org_id, stream_type, &user_id).await?;
     let queries_len = queries.len();
     let mut stream_names = vec![];
     let mut sqls = vec![];

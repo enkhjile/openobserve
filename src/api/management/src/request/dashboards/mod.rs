@@ -207,41 +207,14 @@ pub async fn list_dashboards(
     Query(query): Query<ListDashboardsQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let mut params = query.into(&org_id);
-    let rbac_enabled = infra::rbac::enabled();
-    let pagination = rbac_enabled
-        .then(|| params.page_size_and_idx.take())
-        .flatten();
+    let params = query.into(&org_id);
     let Some(user_id) = get_user_id(&headers) else {
         return MetaHttpResponse::unauthorized("User ID not found in request headers");
     };
-    let mut dashboards = match dashboards::list_dashboards(&user_id, params).await {
+    let dashboards = match crate::rbac::list_dashboards(&user_id, params).await {
         Ok(dashboards) => dashboards,
-        Err(err) => return err.into(),
+        Err(denied) => return denied,
     };
-    if rbac_enabled {
-        let (kind, read) = (
-            infra::rbac::ResourceKind::Dashboard,
-            infra::rbac::Action::Read,
-        );
-        dashboards = match infra::rbac::retain_allowed(&user_id, &org_id, read, dashboards, |d| {
-            infra::rbac::Resource::new(kind, d.1.dashboard_id().unwrap_or_default())
-        })
-        .await
-        {
-            Ok(dashboards) => dashboards,
-            Err(_) => {
-                return MetaHttpResponse::forbidden("Organization RBAC policy is unavailable");
-            }
-        };
-        if let Some((size, index)) = pagination {
-            dashboards = dashboards
-                .into_iter()
-                .skip(usize::try_from(size.saturating_mul(index)).unwrap_or(usize::MAX))
-                .take(usize::try_from(size).unwrap_or(usize::MAX))
-                .collect();
-        }
-    }
     let resp_body: ListDashboardsResponseBody = dashboards.into();
     MetaHttpResponse::json(resp_body)
 }
@@ -448,12 +421,8 @@ pub async fn move_dashboard(
     axum::Json(req_body): axum::Json<MoveDashboardRequestBody>,
 ) -> Response {
     let ids = [dashboard_id.clone()];
-    let dashboards = config::meta::folder::FolderType::Dashboards;
-    if infra::rbac::authorize_folder_move(&org_id, dashboards, &ids, &req_body.to)
-        .await
-        .is_err()
-    {
-        return MetaHttpResponse::forbidden("Access denied by organization RBAC policy");
+    if let Some(denied) = crate::rbac::dashboard_move(&org_id, &ids, &req_body.to).await {
+        return denied;
     }
     if !ensure_dashboard_in_org(&org_id, &dashboard_id).await {
         return MetaHttpResponse::not_found("Dashboard not found");
@@ -506,15 +475,9 @@ pub async fn move_dashboards(
     Headers(user_email): Headers<UserEmail>,
     axum::Json(req_body): axum::Json<MoveDashboardsRequestBody>,
 ) -> Response {
-    let (ids, dashboards) = (
-        &req_body.dashboard_ids,
-        config::meta::folder::FolderType::Dashboards,
-    );
-    if infra::rbac::authorize_folder_move(&org_id, dashboards, ids, &req_body.dst_folder_id)
-        .await
-        .is_err()
-    {
-        return MetaHttpResponse::forbidden("Access denied by organization RBAC policy");
+    let (ids, dst) = (&req_body.dashboard_ids, &req_body.dst_folder_id);
+    if let Some(denied) = crate::rbac::dashboard_move(&org_id, ids, dst).await {
+        return denied;
     }
     if !dashboards_db::all_dashboards_in_org(&org_id, &req_body.dashboard_ids).await {
         return MetaHttpResponse::not_found("Dashboard not found");

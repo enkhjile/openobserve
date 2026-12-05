@@ -82,19 +82,7 @@ impl TableProvider for StorageProvider {
         filters: &mut [(String, Vec<String>)],
         streaming: bool,
     ) -> datafusion::error::Result<Vec<ScanContext>> {
-        if infra::rbac::enabled() {
-            let subject = self.rbac_subject.as_deref().ok_or_else(|| {
-                datafusion::error::DataFusionError::Execution("Metrics identity required".into())
-            })?;
-            infra::rbac::authorize_subject(
-                subject,
-                org_id,
-                infra::rbac::Action::Query,
-                infra::rbac::Resource::stream("metrics", stream_name),
-            )
-            .await
-            .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
-        }
+        crate::rbac::authorize_scan(self.rbac_subject.as_deref(), org_id, stream_name).await?;
         if matches_nothing(org_id, stream_name, &matchers).await? {
             return Ok(vec![]);
         }
@@ -280,11 +268,7 @@ pub async fn data(
     query_tracker: &QueryTracker,
     tx: mpsc::Sender<Result<cluster_rpc::MetricsQueryResponse, tonic::Status>>,
 ) -> Result<()> {
-    if infra::rbac::enabled() {
-        return Err(infra::rbac::denied(
-            "PromQL RPC requires a scoped RBAC execution adapter",
-        ));
-    }
+    crate::rbac::refuse_data()?;
 
     let query = req.query.as_ref().unwrap();
 

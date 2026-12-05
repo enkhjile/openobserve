@@ -656,17 +656,12 @@ pub async fn create_report_v2(
 pub async fn list_reports_v2(
     Path(org_id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
-    Headers(user_email): Headers<UserEmail>,
+    #[cfg(feature = "enterprise")] Headers(user_email): Headers<UserEmail>,
 ) -> Response {
-    let readable_ids = match infra::rbac::readable_object_ids(
-        &user_email.user_id,
-        &org_id,
-        infra::rbac::ResourceKind::Report,
-    )
-    .await
-    {
-        Ok(ids) => ids,
-        Err(_) => return MetaHttpResponse::forbidden("Access denied by organization RBAC policy"),
+    let kind = infra::rbac::ResourceKind::Report;
+    let readable = match crate::rbac::Readable::of_caller(&org_id, kind).await {
+        Ok(readable) => readable,
+        Err(denied) => return denied,
     };
     // Reuse the v1 list handler logic — it already reads ?folder as a filter.
     // Re-map the query key from "folder" to "folder_id" if needed by the service.
@@ -711,7 +706,7 @@ pub async fn list_reports_v2(
     let data = match reports::list(&org_id, filters, _permitted).await {
         Ok(data) => ListReportsResponseBody(
             data.into_iter()
-                .filter(|d| infra::rbac::readable(&readable_ids, &d.report_id))
+                .filter(|d| readable.contains(&d.report_id))
                 .map(|d| {
                     let scheduled_job = scheduled_jobs.remove(&d.report_id);
                     match ListReportsResponseBodyItem::try_from(d) {
@@ -1098,12 +1093,9 @@ pub async fn move_reports(
     Headers(user_email): Headers<UserEmail>,
     axum::Json(req): axum::Json<MoveReportsRequestBody>,
 ) -> Response {
-    let reports = config::meta::folder::FolderType::Reports;
-    if infra::rbac::authorize_folder_move(&org_id, reports, &req.report_ids, &req.dst_folder_id)
-        .await
-        .is_err()
-    {
-        return MetaHttpResponse::forbidden("Access denied by organization RBAC policy");
+    let (ids, dst) = (&req.report_ids, &req.dst_folder_id);
+    if let Some(denied) = crate::rbac::report_move(&org_id, ids, dst).await {
+        return denied;
     }
     let _user_id = user_email.user_id;
     #[cfg(feature = "enterprise")]

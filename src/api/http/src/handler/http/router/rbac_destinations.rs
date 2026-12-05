@@ -17,7 +17,7 @@ use axum::{Extension, Json, extract::Path, response::Response};
 use infra::rbac;
 use serde::Deserialize;
 
-use super::rbac::{VerifiedUser, json_or_forbidden};
+use super::{VerifiedUser, json_or_forbidden};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

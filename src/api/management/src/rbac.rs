@@ -1,0 +1,240 @@
+// Copyright 2026 OpenObserve Inc.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+//! Organization RBAC checks of the management HTTP handlers.
+
+use std::collections::BTreeSet;
+
+use axum::response::Response;
+use config::meta::{
+    dashboards::{Dashboard, ListDashboardsParams},
+    folder::{Folder, FolderType},
+};
+use db::folders::FolderError;
+use infra::{
+    rbac::{Action, DENIED_MESSAGE, Resource, ResourceKind},
+    table::alert_composites::CompositeWithChildren,
+};
+
+use crate::{
+    common::meta::{http::HttpResponse as MetaHttpResponse, stream::Stream},
+    models::alerts::requests::MoveAlertsRequestBody,
+};
+
+const UNAVAILABLE: &str = "Organization RBAC policy is unavailable";
+
+/// Object IDs a caller may read; `None` when RBAC is off or a wildcard grant covers the kind.
+pub(crate) struct Readable(Option<BTreeSet<String>>);
+
+impl Readable {
+    /// The readable IDs of the request's verified caller.
+    pub(crate) async fn of_caller(org_id: &str, kind: ResourceKind) -> Result<Self, Response> {
+        infra::rbac::caller::readable_object_ids(org_id, kind)
+            .await
+            .map(Self)
+            .map_err(|_| MetaHttpResponse::forbidden(DENIED_MESSAGE))
+    }
+
+    pub(crate) async fn of_user(
+        user_id: &str,
+        org_id: &str,
+        kind: ResourceKind,
+    ) -> Result<Self, Response> {
+        infra::rbac::readable_object_ids(user_id, org_id, kind)
+            .await
+            .map(Self)
+            .map_err(|_| MetaHttpResponse::forbidden(DENIED_MESSAGE))
+    }
+
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        infra::rbac::readable(&self.0, id)
+    }
+
+    pub(crate) fn is_restricted(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(crate) fn retain<T>(&self, items: &mut Vec<T>, id: impl Fn(&T) -> &str) {
+        if self.is_restricted() {
+            items.retain(|item| self.contains(id(item)));
+        }
+    }
+
+    /// Narrows an optional ID predicate of a paginated query to the readable IDs.
+    pub(crate) fn restrict(&self, ids: Option<Vec<String>>) -> Option<Vec<String>> {
+        let Some(readable) = &self.0 else {
+            return ids;
+        };
+        match ids {
+            Some(mut ids) => {
+                ids.retain(|id| readable.contains(id));
+                Some(ids)
+            }
+            None => Some(readable.iter().cloned().collect()),
+        }
+    }
+}
+
+/// What a composite's detail may show of the children its caller cannot read.
+pub(crate) struct CompositeAccess {
+    readable: Readable,
+    hide_condition: bool,
+}
+
+impl CompositeAccess {
+    pub(crate) async fn of_caller(composite: &CompositeWithChildren) -> Result<Self, Response> {
+        let definition = &composite.definition;
+        let readable = Readable::of_caller(&definition.org, ResourceKind::Alert).await?;
+        let mut operands = definition.expression.split(['{', '}']).skip(1).step_by(2);
+        let mut children = composite.children.iter().map(|c| c.child_alert_id.as_str());
+        let hide_condition = readable.is_restricted()
+            && (operands.any(|id| !readable.contains(id))
+                || children.any(|id| !readable.contains(id)));
+        Ok(Self {
+            readable,
+            hide_condition,
+        })
+    }
+
+    pub(crate) fn shows(&self, child_id: &str) -> bool {
+        self.readable.contains(child_id)
+    }
+
+    /// The condition names its operands, so it is withheld when any of them is unreadable.
+    pub(crate) fn redact(&self, detail: &mut serde_json::Value) {
+        if self.hide_condition {
+            detail["composite_condition"]["expression"] = serde_json::Value::Null;
+            detail["evaluation"] = serde_json::Value::Null;
+        }
+    }
+}
+
+/// Anomaly configs have no RBAC resource, so a batch naming one is refused whole.
+pub(crate) async fn alert_move(org_id: &str, req: &MoveAlertsRequestBody) -> Option<Response> {
+    if !infra::rbac::enabled() {
+        return None;
+    }
+    if !req.anomaly_config_ids.is_empty() {
+        return Some(MetaHttpResponse::forbidden(DENIED_MESSAGE));
+    }
+    let ids: Vec<String> = req.alert_ids.iter().map(ToString::to_string).collect();
+    folder_move(org_id, FolderType::Alerts, &ids, &req.dst_folder_id).await
+}
+
+pub(crate) async fn dashboard_move(org_id: &str, ids: &[String], dst: &str) -> Option<Response> {
+    folder_move(org_id, FolderType::Dashboards, ids, dst).await
+}
+
+pub(crate) async fn report_move(org_id: &str, ids: &[String], dst: &str) -> Option<Response> {
+    folder_move(org_id, FolderType::Reports, ids, dst).await
+}
+
+/// Lists dashboards and drops unreadable ones before paginating, so a page is never short.
+pub(crate) async fn list_dashboards(
+    user_id: &str,
+    mut params: ListDashboardsParams,
+) -> Result<Vec<(Folder, Dashboard)>, Response> {
+    let enabled = infra::rbac::enabled();
+    let pagination = enabled.then(|| params.page_size_and_idx.take()).flatten();
+    let org_id = params.org_id.clone();
+    let dashboards = openobserve_core::dashboards::list_dashboards(user_id, params)
+        .await
+        .map_err(Response::from)?;
+    if !enabled {
+        return Ok(dashboards);
+    }
+    let resource = |d: &(Folder, Dashboard)| {
+        Resource::new(
+            ResourceKind::Dashboard,
+            d.1.dashboard_id().unwrap_or_default(),
+        )
+    };
+    let dashboards =
+        infra::rbac::retain_allowed(user_id, &org_id, Action::Read, dashboards, resource)
+            .await
+            .map_err(|_| MetaHttpResponse::forbidden(UNAVAILABLE))?;
+    let Some((size, index)) = pagination else {
+        return Ok(dashboards);
+    };
+    Ok(dashboards
+        .into_iter()
+        .skip(usize::try_from(size.saturating_mul(index)).unwrap_or(usize::MAX))
+        .take(usize::try_from(size).unwrap_or(usize::MAX))
+        .collect())
+}
+
+pub(crate) async fn readable_streams(
+    user_id: &str,
+    org_id: &str,
+    streams: Vec<Stream>,
+) -> Result<Vec<Stream>, Response> {
+    let resource = |s: &Stream| Resource::stream(&s.stream_type.to_string(), &s.name);
+    infra::rbac::retain_allowed(user_id, org_id, Action::Read, streams, resource)
+        .await
+        .map_err(|_| MetaHttpResponse::forbidden(UNAVAILABLE))
+}
+
+/// Keeps the folders the RBAC caller may see; with RBAC off, all of them.
+pub(crate) async fn visible_folders(
+    org_id: &str,
+    folder_type: FolderType,
+    folders: Result<Vec<Folder>, FolderError>,
+) -> Result<Vec<Folder>, FolderError> {
+    let folders = folders?;
+    match infra::rbac::visible_folders(org_id, folder_type).await {
+        Ok(visible) => Ok(folders
+            .into_iter()
+            .filter(|folder| infra::rbac::readable(&visible, &folder.folder_id))
+            .collect()),
+        Err(_) => Err(denied_folder()),
+    }
+}
+
+/// Under RBAC a missing folder is refused like a hidden one, so names cannot be probed.
+pub(crate) async fn visible_folder(
+    org_id: &str,
+    folder_type: FolderType,
+    folder: Result<Folder, FolderError>,
+) -> Result<Folder, FolderError> {
+    if !infra::rbac::enabled() {
+        return folder;
+    }
+    let folder = folder.map_err(|_| denied_folder())?;
+    visible_folders(org_id, folder_type, Ok(vec![folder]))
+        .await?
+        .pop()
+        .ok_or_else(denied_folder)
+}
+
+async fn folder_move(
+    org_id: &str,
+    folder_type: FolderType,
+    ids: &[String],
+    destination: &str,
+) -> Option<Response> {
+    infra::rbac::authorize_folder_move(org_id, folder_type, ids, destination)
+        .await
+        .err()
+        .map(|_| MetaHttpResponse::forbidden(DENIED_MESSAGE))
+}
+
+/// The handlers answer this variant with a 403 carrying its message unchanged.
+fn denied_folder() -> FolderError {
+    FolderError::PermittedFoldersValidator(DENIED_MESSAGE.to_owned())
+}
+
+#[cfg(test)]
+#[path = "request/folders_rbac_tests.rs"]
+mod folders_tests;

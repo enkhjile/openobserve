@@ -16,6 +16,9 @@
 use std::future::Future;
 
 use anyhow::{Result, bail};
+use config::meta::user::OrgIngestionPrincipal;
+
+use super::{Action, Resource, ResourceKind};
 
 tokio::task_local! {
     static CALLER: Caller;
@@ -28,6 +31,8 @@ pub enum Caller {
     User(String),
     /// A stable policy subject a trusted boundary already resolved.
     Subject(String),
+    /// An organization ingestion token, verified against its primary-store row.
+    Token(OrgIngestionPrincipal),
 }
 
 /// Runs `fut` as `caller`; a nested scope may only repeat the current caller.
@@ -39,14 +44,6 @@ pub async fn scope<F: Future>(caller: Caller, fut: F) -> Result<F::Output> {
         Some(existing) if existing != caller => bail!("RBAC caller cannot change within a request"),
         _ => Ok(CALLER.scope(caller, fut).await),
     }
-}
-
-/// [`scope`] for a verified user; with RBAC disabled it runs `fut` without copying `email`.
-pub async fn scope_user<F: Future>(email: &str, fut: F) -> Result<F::Output> {
-    if !super::enabled() {
-        return Ok(fut.await);
-    }
-    scope(Caller::User(email.to_owned()), fut).await
 }
 
 /// `fut` carrying the caller of the task that creates it, for work handed to `tokio::spawn`.
@@ -75,10 +72,24 @@ pub fn current() -> Option<Caller> {
 
 /// The current caller's subject when a trusted boundary already resolved it.
 pub fn subject() -> Option<String> {
-    match current()? {
-        Caller::Subject(subject) => Some(subject),
-        Caller::User(_) => None,
-    }
+    CALLER
+        .try_with(|caller| match caller {
+            Caller::Subject(subject) => Some(subject.clone()),
+            Caller::User(_) | Caller::Token(_) => None,
+        })
+        .ok()
+        .flatten()
+}
+
+/// The org ingestion token the current request authenticated with.
+pub fn token() -> Option<OrgIngestionPrincipal> {
+    CALLER
+        .try_with(|caller| match caller {
+            Caller::Token(principal) => Some(principal.clone()),
+            Caller::User(_) | Caller::Subject(_) => None,
+        })
+        .ok()
+        .flatten()
 }
 
 /// The current caller's stable policy subject; no caller denies.
@@ -86,7 +97,39 @@ pub async fn current_subject() -> Result<String> {
     match current() {
         Some(Caller::Subject(subject)) => Ok(subject),
         Some(Caller::User(email)) => super::user_subject(&email).await,
-        None => bail!("RBAC execution identity required"),
+        Some(Caller::Token(_)) | None => bail!("RBAC execution identity required"),
+    }
+}
+
+/// [`super::readable_object_ids`] for the request's verified user.
+pub async fn readable_object_ids(
+    organization: &str,
+    kind: ResourceKind,
+) -> Result<Option<std::collections::BTreeSet<String>>> {
+    if !super::enabled() {
+        return Ok(None);
+    }
+    super::readable_object_ids(&user_email()?, organization, kind).await
+}
+
+/// [`super::retain_allowed`] for the request's verified user.
+pub async fn retain_allowed<T>(
+    organization: &str,
+    action: Action,
+    items: Vec<T>,
+    resource: impl Fn(&T) -> Resource,
+) -> Result<Vec<T>> {
+    if !super::enabled() {
+        return Ok(items);
+    }
+    super::retain_allowed(&user_email()?, organization, action, items, resource).await
+}
+
+/// The verified email of the request's user; any other caller is denied.
+fn user_email() -> Result<String> {
+    match current() {
+        Some(Caller::User(email)) => Ok(email),
+        _ => bail!("RBAC user identity required"),
     }
 }
 

@@ -21,7 +21,7 @@ use std::sync::{
 use anyhow::{Context, Result, ensure};
 use base64::Engine;
 use chromiumoxide::{
-    Page,
+    Browser, BrowserConfig, Page,
     cdp::browser_protocol::{
         fetch::{
             self, ContinueRequestParams, EventRequestPaused, FailRequestParams,
@@ -32,7 +32,10 @@ use chromiumoxide::{
 };
 use futures::StreamExt;
 
-use super::scoped::{self, Scope};
+use super::{
+    GenerateReportError,
+    scoped::{self, Scope},
+};
 
 #[derive(Clone, Copy, PartialEq)]
 enum RequestKind {
@@ -157,8 +160,80 @@ impl Drop for BrowserScope {
     }
 }
 
+/// The RBAC side of one report render; every step is a no-op for an unscoped report.
+pub(super) struct Render {
+    guard: Option<BrowserScope>,
+    scoped: Option<(Scope, tempfile::TempDir)>,
+}
+
+impl Render {
+    pub fn new(scope: Option<&Scope>) -> Result<Self, GenerateReportError> {
+        let scoped = scope
+            .map(|scope| Ok((scope.clone(), tempfile::tempdir()?)))
+            .transpose()
+            .map_err(|_: std::io::Error| denied())?;
+        Ok(Self {
+            guard: None,
+            scoped,
+        })
+    }
+
+    /// A scoped render gets an isolated profile; `default` is not even resolved for it.
+    pub async fn launch_config(
+        &self,
+        default: impl Future<Output = &'static Option<BrowserConfig>>,
+    ) -> Result<BrowserConfig, GenerateReportError> {
+        match &self.scoped {
+            Some((_, profile)) => launch_config(profile.path()).map_err(|_| denied()),
+            None => Ok(default.await.as_ref().unwrap().clone()),
+        }
+    }
+
+    /// Opens `url`; a scoped render intercepts every request before the first navigation.
+    pub async fn new_page(
+        &mut self,
+        browser: &Browser,
+        url: &str,
+    ) -> Result<Page, GenerateReportError> {
+        let Some(scope) = self.scoped.as_ref().map(|(scope, _)| scope.clone()) else {
+            return Ok(browser.new_page(url).await?);
+        };
+        let page = browser.new_page("about:blank").await?;
+        let cfg = config::get_config();
+        let guard = BrowserScope::attach(&page, &cfg.common.web_url, &cfg.common.base_uri, scope)
+            .await
+            .map_err(|_| denied())?;
+        self.guard = Some(guard);
+        page.goto(url).await?;
+        Ok(page)
+    }
+
+    pub async fn login_form_ready(&self, page: &Page) -> Result<(), GenerateReportError> {
+        if self.guard.is_some() {
+            await_login_form(page).await.map_err(|_| denied())?;
+        }
+        Ok(())
+    }
+
+    /// A scoped render never delivers a partially loaded dashboard.
+    pub async fn refuse_partial(&self, browser: &mut Browser) -> Result<(), GenerateReportError> {
+        if self.scoped.is_some() {
+            browser.close().await?;
+            return Err(denied());
+        }
+        Ok(())
+    }
+
+    pub fn complete(&self) -> Result<(), GenerateReportError> {
+        match &self.guard {
+            Some(guard) => guard.complete().map_err(|_| denied()),
+            None => Ok(()),
+        }
+    }
+}
+
 /// An isolated, cache-free browser profile for one scoped report render.
-pub(super) fn launch_config(profile: &std::path::Path) -> Result<chromiumoxide::BrowserConfig> {
+fn launch_config(profile: &std::path::Path) -> Result<chromiumoxide::BrowserConfig> {
     let cfg = config::get_config();
     chromiumoxide::browser::BrowserConfig::builder()
         .chrome_executable(&cfg.chrome.chrome_path)
@@ -184,7 +259,7 @@ pub(super) fn launch_config(profile: &std::path::Path) -> Result<chromiumoxide::
 }
 
 /// Waits until the login form exists and the web app has stopped replacing it while starting up.
-pub(super) async fn await_login_form(page: &Page) -> Result<()> {
+async fn await_login_form(page: &Page) -> Result<()> {
     const STABLE_PASSWORD_INPUT: &str = "(() => { \
         const input = document.querySelector(\"input[type='password']\"); \
         const stable = input !== null && window.__o2ReportLoginInput === input; \
@@ -203,6 +278,10 @@ pub(super) async fn await_login_form(page: &Page) -> Result<()> {
     tokio::time::timeout(std::time::Duration::from_secs(15), settled)
         .await
         .context("Report login form did not render")
+}
+
+fn denied() -> GenerateReportError {
+    GenerateReportError::ScopedRenderingDenied
 }
 
 async fn handle(

@@ -13,17 +13,30 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+#[path = "rbac_destinations.rs"]
+mod destinations;
+#[cfg(test)]
+#[path = "rbac_forwarding_tests.rs"]
+mod forwarding_tests;
+
 use axum::{
-    Json,
-    extract::{FromRequestParts, MatchedPath, Path, RawPathParams, Request},
+    Json, Router,
+    extract::{FromRequestParts, MatchedPath, OriginalUri, Path, RawPathParams, Request},
     http::{Method, StatusCode, request::Parts},
-    middleware::Next,
+    middleware::{self, Next},
     response::{IntoResponse, Response},
+    routing::{get, post, put},
 };
 use config::meta::user::OrgIngestionPrincipal;
-use infra::rbac::{self, Action, Resource, ResourceKind};
-use openobserve_api_common::auth::validator::AuthError;
+use infra::rbac::{
+    self, Action, Resource, ResourceKind,
+    caller::{self, Caller},
+};
+use openobserve_api_common::auth::validator::{AuthError, AuthValidationResult};
 use serde::Deserialize;
+
+/// Data nodes serve a router's forwarded requests under this prefix, and only with RBAC on.
+pub(crate) const FORWARD_PREFIX: &str = "/internal/rbac/v1";
 
 /// The ingestion routes whose handlers authorize each destination for an org ingestion token.
 const TOKEN_INGEST_ROUTES: [&str; 6] = [
@@ -53,6 +66,54 @@ pub(super) struct VerifiedUser(pub String);
 pub(super) struct PolicyUpdate {
     expected_version: u64,
     grants: Vec<rbac::Grant>,
+}
+
+/// The RBAC management API, mounted with the other `/api` service routes.
+#[rustfmt::skip]
+pub(super) fn routes() -> Router {
+    Router::new()
+        .route("/{org_id}/rbac/me", get(me))
+        .route("/{org_id}/rbac/destinations", put(destinations::put))
+        .route("/{org_id}/rbac/destinations/available", post(destinations::available))
+        .route("/{org_id}/rbac/subjects", get(subjects))
+        .route("/{org_id}/rbac/policy", get(get_policy).put(put_policy))
+        .route("/{org_id}/rbac/bootstrap", post(bootstrap))
+}
+
+/// Adds the service routes again under [`FORWARD_PREFIX`], on enforcing data nodes only.
+/// Merging an empty router instead would replace the node's fallback, so it is left untouched.
+pub(super) fn with_forwarding_routes(router: Router) -> Router {
+    if !rbac::enabled() {
+        return router;
+    }
+    router.nest(
+        &format!("{FORWARD_PREFIX}/api"),
+        super::service_routes().layer(middleware::from_fn(require_enabled_forwarding)),
+    )
+}
+
+/// A router node's `/api` routes under RBAC: authorized here, then dispatched to a data node.
+pub(crate) fn router_routes() -> Option<Router> {
+    rbac::enabled().then(|| Router::new().nest("/api", proxy_service_routes()))
+}
+
+/// The data-node URL path for a proxied `path`, which keeps the base URI.
+pub(crate) fn forwarded_path(path: &str) -> String {
+    if !rbac::enabled() {
+        return path.to_owned();
+    }
+    let base = config::get_config()
+        .common
+        .base_uri
+        .trim_end_matches('/')
+        .to_owned();
+    let path = path.strip_prefix(&base).unwrap_or(path);
+    format!("{base}{FORWARD_PREFIX}{path}")
+}
+
+/// The forwarding mount already sees the base removed; upstream's proxied path keeps it.
+pub(crate) fn proxied_path<'a>(api_path: &'a str, path: &'a str) -> &'a str {
+    if rbac::enabled() { api_path } else { path }
 }
 
 pub(super) fn disposition(method: &str, path: &str) -> Disposition {
@@ -238,10 +299,11 @@ pub(super) async fn route_gate(request: Request, next: Next) -> Response {
 pub(super) async fn authorize(
     parts: &mut Parts,
     credential: &str,
-    email: &mut String,
-    has_user_role: bool,
-    token_name: Option<&str>,
+    result: &mut AuthValidationResult,
 ) -> Result<(), Response> {
+    let has_user_role = result.user_role.is_some();
+    let token_name = result.token_name.as_deref();
+    let email = &mut result.user_email;
     if !rbac::enabled() {
         parts.extensions.insert(VerifiedUser(email.clone()));
         return Ok(());
@@ -254,6 +316,26 @@ pub(super) async fn authorize(
         return Ok(());
     }
     authorize_enabled(parts, email, has_user_role).await
+}
+
+/// Runs the handler as the caller [`authorize`] verified, so deeper checks see that identity.
+pub(super) async fn run(request: Request, next: Next) -> Response {
+    if !rbac::enabled() {
+        return next.run(request).await;
+    }
+    let extensions = request.extensions();
+    let caller = match extensions.get::<OrgIngestionPrincipal>() {
+        Some(principal) => Caller::Token(principal.clone()),
+        None => Caller::User(
+            extensions
+                .get::<VerifiedUser>()
+                .map(|user| user.0.clone())
+                .unwrap_or_default(),
+        ),
+    };
+    caller::scope(caller, next.run(request))
+        .await
+        .unwrap_or_else(|_| StatusCode::FORBIDDEN.into_response())
 }
 
 pub(super) async fn me(
@@ -367,8 +449,7 @@ pub(super) fn canonical_route(path: &str) -> &str {
         path.strip_prefix(base.trim_end_matches('/'))
             .unwrap_or(path)
     };
-    path.strip_prefix(crate::router::http::RBAC_FORWARD_PREFIX)
-        .unwrap_or(path)
+    path.strip_prefix(FORWARD_PREFIX).unwrap_or(path)
 }
 
 pub(super) async fn gate(enabled: bool, request: Request, next: Next) -> Response {
@@ -489,6 +570,17 @@ async fn authorize_token(
     })
 }
 
+fn proxy_service_routes() -> Router {
+    let dispatch = |mut request: Request, _next: Next| async move {
+        if let Some(original) = request.extensions().get::<OriginalUri>() {
+            let uri = original.0.clone();
+            *request.uri_mut() = uri;
+        }
+        crate::router::http::dispatch(request).await
+    };
+    super::with_service_layers(super::service_route_table().layer(middleware::from_fn(dispatch)))
+}
+
 fn org_param(params: &RawPathParams) -> Result<&str, Response> {
     params
         .iter()
@@ -529,451 +621,5 @@ fn resource_for(parts: &Parts, kind: ResourceKind, name: &str) -> Result<Resourc
 }
 
 #[cfg(test)]
-mod tests {
-    use axum::{Router, body::Body, middleware, routing::get};
-    use tower::ServiceExt;
-
-    use super::*;
-
-    const TOKEN_ORG: &str = "token-org";
-
-    async fn token_probe(request: Request) -> Response {
-        let (mut parts, _) = request.into_parts();
-        let credential = parts.headers["authorization"].to_str().unwrap().to_owned();
-        let mut email = "root@example.test".to_owned();
-        if let Err(response) = authorize(
-            &mut parts,
-            &credential,
-            &mut email,
-            false,
-            Some("collector"),
-        )
-        .await
-        {
-            return response;
-        }
-        let principal = parts
-            .extensions
-            .get::<OrgIngestionPrincipal>()
-            .map(|principal| principal.token_id.clone());
-        Json(serde_json::json!({"email": email, "token": principal})).into_response()
-    }
-
-    async fn send_token(path: &str, token: &str) -> (StatusCode, serde_json::Value) {
-        let app = Router::new()
-            .route(
-                "/api/{org_id}/{stream_name}/_json",
-                axum::routing::any(token_probe),
-            )
-            .route("/api/{org_id}/streams", axum::routing::any(token_probe));
-        let basic = config::utils::base64::encode(&format!("root@example.test:{token}"));
-        let request = Request::builder()
-            .method("POST")
-            .uri(path)
-            .header("authorization", format!("Basic {basic}"))
-            .body(Body::empty())
-            .unwrap();
-        let response = app.oneshot(request).await.unwrap();
-        let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        (status, serde_json::from_slice(&bytes).unwrap_or_default())
-    }
-
-    /// A token acts only as its own primary-store row, never as the username sent with it.
-    #[tokio::test]
-    async fn rbac_ingestion_token_drops_the_claimed_username_and_is_re_read() {
-        if std::env::var_os("O2_RBAC_TOKEN_CHILD").is_none() {
-            let directory =
-                std::env::temp_dir().join(format!("rbac-token-{}", config::ider::uuid()));
-            let test = "handler::http::router::rbac::tests::rbac_ingestion_token_drops_the_claimed_username_and_is_re_read";
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", test, "--nocapture"])
-                .env("O2_RBAC_TOKEN_CHILD", "1")
-                .env("ZO_RBAC_ENABLED", "true")
-                .env("ZO_DATA_DIR", &directory)
-                .status()
-                .unwrap();
-            if directory.exists() {
-                std::fs::remove_dir_all(directory).unwrap();
-            }
-            assert!(status.success());
-            return;
-        }
-        infra::db_init().await.unwrap();
-        infra::table::migrate().await.unwrap();
-        openobserve_core::organization::check_and_create_org_without_ofga(TOKEN_ORG)
-            .await
-            .unwrap();
-        infra::table::users::add(infra::table::users::UserRecord {
-            email: "root@example.test".into(),
-            first_name: String::new(),
-            last_name: String::new(),
-            password: String::new(),
-            salt: String::new(),
-            is_root: true,
-            password_ext: None,
-            user_type: config::meta::user::UserType::Internal,
-            created_at: 0,
-            updated_at: 0,
-            must_reset_password: false,
-            password_reset_reason: None,
-            flagged_at: None,
-            password_updated_at: None,
-        })
-        .await
-        .unwrap();
-        let token = infra::table::org_ingestion_tokens::generate_token();
-        let id = config::ider::uuid();
-        infra::table::org_ingestion_tokens::add(
-            &infra::table::org_ingestion_tokens::OrgIngestionTokenRecord {
-                id: id.clone(),
-                org_id: TOKEN_ORG.into(),
-                name: "collector".into(),
-                token: token.clone(),
-                description: String::new(),
-                is_default: false,
-                enabled: true,
-                created_by: "root@example.test".into(),
-                created_at: 0,
-                updated_at: 0,
-                splunk_token: None,
-            },
-        )
-        .await
-        .unwrap();
-        let policy = rbac::bootstrap("root@example.test", TOKEN_ORG)
-            .await
-            .unwrap();
-        let mut grants = policy.grants;
-        grants.push(rbac::Grant {
-            subject: format!("org-token:{id}"),
-            role: rbac::Role::Ingester,
-            resources: vec![Resource::stream("logs", "permitted")],
-        });
-        rbac::replace_policy("root@example.test", TOKEN_ORG, policy.version, grants)
-            .await
-            .unwrap();
-
-        let ingest = format!("/api/{TOKEN_ORG}/permitted/_json");
-        let (status, body) = send_token(&ingest, &token).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["email"], "", "the claimed username must not survive");
-        assert_eq!(body["token"], id.as_str());
-        let unknown = format!(
-            "{}unknown",
-            infra::table::org_ingestion_tokens::ORG_INGESTION_TOKEN_PREFIX
-        );
-        assert_eq!(
-            send_token(&ingest, &unknown).await.0,
-            StatusCode::UNAUTHORIZED
-        );
-        let read = format!("/api/{TOKEN_ORG}/streams");
-        assert_eq!(send_token(&read, &token).await.0, StatusCode::FORBIDDEN);
-        infra::table::org_ingestion_tokens::set_enabled(TOKEN_ORG, "collector", false)
-            .await
-            .unwrap();
-        assert_eq!(
-            send_token(&ingest, &token).await.0,
-            StatusCode::UNAUTHORIZED
-        );
-    }
-
-    #[tokio::test]
-    async fn ingestion_credential_cannot_be_used_as_a_user_without_an_adapted_route() {
-        let request = Request::builder()
-            .method("POST")
-            .uri("/api/org/_search")
-            .body(Body::empty())
-            .unwrap();
-        let (mut parts, _) = request.into_parts();
-        let credential = format!("Basic {}", config::utils::base64::encode("root:o2oi_token"));
-        assert!(authorize_token(&mut parts, &credential).await.is_err());
-    }
-
-    #[test]
-    fn token_routes_are_upstream_ingestion_writes_the_route_gate_admits() {
-        for route in TOKEN_INGEST_ROUTES {
-            let path = route
-                .trim_start_matches("/api/")
-                .replace("{org_id}", "org")
-                .replace("{stream_name}", "logs");
-            assert!(
-                common::meta::ingestion_routes::is_ingestion_write(
-                    &Method::POST,
-                    &path,
-                    Some(route)
-                ),
-                "{route}"
-            );
-            assert_ne!(
-                disposition("POST", route),
-                Disposition::Unsupported,
-                "{route}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn unknown_direct_api_and_alternate_auth_routes_deny() {
-        for path in [
-            "/api/org/future",
-            "/aws/org/logs/_kinesis_firehose",
-            "/api/public_dashboards/slug/data",
-            "/proxy/org/target",
-        ] {
-            let app = Router::new()
-                .route(path, get(|| async { "sensitive" }))
-                .layer(middleware::from_fn(|req, next| gate(true, req, next)));
-            let response = app
-                .oneshot(
-                    Request::builder()
-                        .uri(path)
-                        .header("user_id", "root@example.com")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
-        }
-    }
-
-    #[tokio::test]
-    async fn disabled_mode_and_public_health_retain_behavior() {
-        for (enabled, path) in [(false, "/api/org/future"), (true, "/healthz")] {
-            let app = Router::new()
-                .route(path, get(|| async { "ok" }))
-                .layer(middleware::from_fn(move |req, next| {
-                    gate(enabled, req, next)
-                }));
-            let response = app
-                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-        }
-    }
-
-    #[tokio::test]
-    async fn serving_router_denies_unsupported_operations_before_authentication() {
-        for (method, path) in [
-            ("POST", "/api/org/_bulk"),
-            ("GET", "/api/public_dashboards/slug/data"),
-            ("POST", "/api/org/prometheus/api/v1/query_exemplars"),
-        ] {
-            let app = super::super::create_app_router(|_| Router::new())
-                .layer(middleware::from_fn(|req, next| gate(true, req, next)));
-            let response = app
-                .oneshot(
-                    Request::builder()
-                        .method(method)
-                        .uri(path)
-                        .header("user_id", "root@example.com")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
-        }
-    }
-
-    #[tokio::test]
-    async fn future_web_api_is_not_a_static_asset_exception() {
-        let app = Router::new()
-            .route("/web/admin/export", get(|| async { "secret" }))
-            .layer(middleware::from_fn(|req, next| gate(true, req, next)));
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/web/admin/export")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    }
-
-    #[test]
-    fn only_scoped_promql_execution_routes_are_declared() {
-        for method in ["GET", "POST"] {
-            for endpoint in ["query", "query_range"] {
-                assert_eq!(
-                    disposition(
-                        method,
-                        &format!("/api/{{org_id}}/prometheus/api/v1/{endpoint}")
-                    ),
-                    Disposition::MetricsQuery
-                );
-            }
-            for endpoint in [
-                "query_exemplars",
-                "query_data",
-                "metadata",
-                "series",
-                "labels",
-                "format_query",
-                "parse_tree",
-                "write",
-            ] {
-                assert_eq!(
-                    disposition(
-                        method,
-                        &format!("/api/{{org_id}}/prometheus/api/v1/{endpoint}")
-                    ),
-                    Disposition::Unsupported
-                );
-            }
-        }
-        assert_eq!(
-            disposition("POST", "/api/{org_id}/ingest/metrics/_json"),
-            Disposition::Member
-        );
-    }
-
-    #[test]
-    fn only_otlp_log_export_is_declared_among_alternate_log_protocols() {
-        assert_eq!(
-            disposition("POST", "/api/{org_id}/v1/logs"),
-            Disposition::Member
-        );
-        for path in [
-            "/api/{org_id}/_bulk",
-            "/api/{org_id}/_hec",
-            "/api/{org_id}/loki/api/v1/push",
-            "/api/{org_id}/v1/metrics",
-        ] {
-            assert_eq!(
-                disposition("POST", path),
-                Disposition::Unsupported,
-                "{path}"
-            );
-        }
-    }
-
-    #[test]
-    fn stream_type_ambiguity_and_noncanonical_names_deny() {
-        let (parts, _) = Request::builder()
-            .uri("/api/org/streams/logs?type=logs&type=metrics")
-            .body(Body::empty())
-            .unwrap()
-            .into_parts();
-        assert!(resource_for(&parts, ResourceKind::Stream, "logs").is_err());
-        let (parts, _) = Request::builder()
-            .uri("/api/org/streams/logs?type=unknown")
-            .body(Body::empty())
-            .unwrap()
-            .into_parts();
-        assert!(resource_for(&parts, ResourceKind::Stream, "logs").is_err());
-    }
-
-    #[tokio::test]
-    async fn a_login_without_an_org_role_is_refused() {
-        let (mut parts, _) = Request::new(Body::empty()).into_parts();
-        assert!(
-            authorize_enabled(&mut parts, "root@example.com", false)
-                .await
-                .is_err()
-        );
-    }
-    #[test]
-    fn folders_list_for_members_change_for_admins_and_moves_check_each_object() {
-        let folders = "/api/v2/{org_id}/folders/{folder_type}";
-        let folder = "/api/v2/{org_id}/folders/{folder_type}/{folder_id}";
-        let by_name = "/api/v2/{org_id}/folders/{folder_type}/name/{folder_name}";
-        for (method, path) in [("GET", folders), ("GET", folder), ("GET", by_name)] {
-            assert_eq!(disposition(method, path), Disposition::Member, "{path}");
-        }
-        for (method, path) in [("POST", folders), ("PUT", folder), ("DELETE", folder)] {
-            assert_eq!(
-                disposition(method, path),
-                Disposition::Permission(Action::Manage, ResourceKind::Organization, ""),
-                "{method} {path}"
-            );
-        }
-        for (method, path) in [
-            ("PATCH", "/api/{org_id}/dashboards/move"),
-            ("PUT", "/api/{org_id}/folders/dashboards/{dashboard_id}"),
-            ("PATCH", "/api/v2/{org_id}/alerts/move"),
-            ("PATCH", "/api/v2/{org_id}/reports/move"),
-        ] {
-            assert_eq!(disposition(method, path), Disposition::Member, "{path}");
-        }
-        for supported in ["dashboards", "alerts", "reports"] {
-            assert!(folder_type_supported(supported));
-        }
-        for refused in [
-            "synthetics",
-            "workflows",
-            "prompts",
-            "downtimes",
-            "fleets",
-            "",
-        ] {
-            assert!(!folder_type_supported(refused), "{refused}");
-        }
-    }
-
-    #[test]
-    fn oidc_sign_in_routes_stay_reachable_like_password_login() {
-        for (method, path) in [
-            ("GET", "/auth/oidc/login"),
-            ("GET", "/auth/oidc/callback"),
-            ("GET", "/auth/oidc/session"),
-            ("POST", "/auth/oidc/logout"),
-        ] {
-            assert_eq!(disposition(method, path), Disposition::Public, "{path}");
-        }
-    }
-
-    #[test]
-    fn search_helpers_check_their_streams_and_index_lookups_stay_refused() {
-        for (method, path) in [
-            ("GET", "/api/{org_id}/{stream_name}/_around"),
-            ("POST", "/api/{org_id}/{stream_name}/_around"),
-            ("GET", "/api/{org_id}/{stream_names}/_around_multi"),
-            ("POST", "/api/{org_id}/_values_stream"),
-            ("POST", "/api/{org_id}/result_schema"),
-            (
-                "GET",
-                "/api/{org_id}/{stream_name}/traces/{trace_id}/details",
-            ),
-            ("GET", "/api/{org_id}/{stream_name}/traces/{trace_id}/dag"),
-        ] {
-            assert_eq!(disposition(method, path), Disposition::Query, "{path}");
-        }
-        assert_eq!(
-            disposition("GET", "/api/{org_id}/{stream_name}/_values"),
-            Disposition::Permission(Action::Query, ResourceKind::Stream, "stream_name")
-        );
-        for path in [
-            "/api/{org_id}/traces/time_range",
-            "/api/{org_id}/{stream_name}/traces/time_range",
-        ] {
-            assert_eq!(disposition("GET", path), Disposition::Unsupported, "{path}");
-        }
-        assert_eq!(
-            disposition("POST", "/api/{org_id}/_search_history"),
-            Disposition::Unsupported
-        );
-    }
-
-    #[test]
-    fn scoped_collections_delegate_to_permission_filtered_handlers() {
-        for path in [
-            "/api/{org_id}/dashboards",
-            "/api/{org_id}/savedviews",
-            "/api/v2/{org_id}/alerts",
-            "/api/v2/{org_id}/reports",
-        ] {
-            assert!(matches!(disposition("GET", path), Disposition::Member));
-            assert!(matches!(
-                disposition("POST", path),
-                Disposition::Permission(Action::Write, _, "*")
-            ));
-        }
-    }
-}
+#[path = "rbac_tests.rs"]
+mod tests;

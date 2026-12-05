@@ -628,15 +628,9 @@ pub async fn list(
     )
     .await;
 
-    let read = infra::rbac::Action::Read;
-    let user = &_user_email.user_id;
-    indices = match infra::rbac::retain_allowed(user, &org_id, read, indices, |s| {
-        infra::rbac::Resource::stream(&s.stream_type.to_string(), &s.name)
-    })
-    .await
-    {
+    indices = match crate::rbac::readable_streams(&_user_email.user_id, &org_id, indices).await {
         Ok(indices) => indices,
-        Err(_) => return MetaHttpResponse::forbidden("Organization RBAC policy is unavailable"),
+        Err(denied) => return denied,
     };
 
     // The AI chat-events stream is internal: readable only through the Chat

@@ -46,17 +46,7 @@ impl Metrics for MetricsQuerier {
         &self,
         req: Request<MetricsQueryRequest>,
     ) -> Result<Response<MetricsQueryResponse>, Status> {
-        if infra::rbac::enabled()
-            && req
-                .get_ref()
-                .rbac_subject
-                .as_deref()
-                .is_none_or(str::is_empty)
-        {
-            return Err(Status::permission_denied(
-                "Metrics execution identity required",
-            ));
-        }
+        search_service::rbac::require_metrics_subject(req.get_ref())?;
         let start = std::time::Instant::now();
         let parent_cx =
             global::get_text_map_propagator(|prop| prop.extract(&MetadataMap(req.metadata())));

@@ -27,7 +27,8 @@ use infra::{
 };
 use ingestion_common::IngestUser;
 
-use super::batch_execution::ExecutablePipeline;
+use super::{batch_execution::ExecutablePipeline, db::PipelineError};
+use crate::authz::Refusal;
 
 #[derive(Debug, Clone)]
 pub(super) struct ScopedContext {
@@ -117,7 +118,7 @@ pub async fn authorize_ingest(org: &str, user: &IngestUser, resources: &[Resourc
 }
 
 /// Authorizes a log destination and every scoped pipeline output for `user`, before any write.
-pub async fn authorize_log_destinations(
+async fn authorize_log_destinations(
     org: &str,
     stream: &str,
     user: &IngestUser,
@@ -128,7 +129,77 @@ pub async fn authorize_log_destinations(
     load(org, stream, user).await.map_err(infra::rbac::denied)
 }
 
-pub async fn validate_save(pipeline: &Pipeline) -> Result<()> {
+/// A handler's placeholder user, replaced by the org ingestion token the request verified.
+pub fn verified_user(user: IngestUser) -> IngestUser {
+    match (user, infra::rbac::caller::token()) {
+        (IngestUser::User(_), Some(principal)) => IngestUser::OrgToken(principal),
+        (user, _) => user,
+    }
+}
+
+/// Authorizes a log write as the verified user, returning its scoped pipelines; `None` with RBAC
+/// off.
+pub async fn scoped_logs(
+    org: &str,
+    stream: &str,
+    user: IngestUser,
+    is_derived: bool,
+) -> infra::errors::Result<(IngestUser, Option<Vec<ExecutablePipeline>>)> {
+    if !infra::rbac::enabled() {
+        return Ok((user, None));
+    }
+    let user = verified_user(user);
+    if is_derived && !matches!(user, IngestUser::SystemJob(_)) {
+        return Err(infra::rbac::denied(
+            "Derived ingestion requires a scoped adapter",
+        ));
+    }
+    let pipelines = authorize_log_destinations(org, stream, &user).await?;
+    Ok((user, Some(pipelines)))
+}
+
+/// [`scoped_logs`] for an OTLP export, with the user its usage is reported under.
+pub async fn scoped_otlp_logs(
+    org: &str,
+    stream: &str,
+    user_email: &str,
+) -> infra::errors::Result<(String, Option<Vec<ExecutablePipeline>>)> {
+    let user = IngestUser::User(user_email.to_owned());
+    let (user, pipelines) = scoped_logs(org, stream, user, false).await?;
+    Ok((attributed_user(Some(&user), user_email), pipelines))
+}
+
+/// Under RBAC an org token is attributed to its verified row, never the Basic username it sent.
+pub fn attributed_user(scoped_user: Option<&IngestUser>, user_email: &str) -> String {
+    match scoped_user {
+        Some(token @ IngestUser::OrgToken(_)) => token.to_email(),
+        _ => user_email.to_owned(),
+    }
+}
+
+/// Whether RBAC refuses a trace write: the stream needs Ingest and must feed no pipeline.
+pub async fn trace_write_denied(
+    stream: &StreamParams,
+    user: &IngestUser,
+    executable_pipelines: &[ExecutablePipeline],
+) -> bool {
+    if !infra::rbac::enabled() {
+        return false;
+    }
+    let (org, stream) = (stream.org_id.as_str(), stream.stream_name.as_str());
+    let allowed = authorize_ingest(org, user, &[Resource::stream("traces", stream)]).await;
+    let has_pipeline = infra::pipeline::execution::has_enabled_source(org, stream, "traces").await;
+    allowed.is_err()
+        || !has_pipeline.is_ok_and(|present| !present)
+        || !executable_pipelines.is_empty()
+}
+
+/// A failed pipeline run refuses the whole scoped write instead of storing partial results.
+pub fn fail_closed(error: impl std::fmt::Display) -> infra::errors::Result<()> {
+    infra::rbac::refuse_when_enabled(error)
+}
+
+async fn validate_save(pipeline: &Pipeline) -> Result<()> {
     if !infra::rbac::enabled() {
         return Ok(());
     }
@@ -145,14 +216,25 @@ pub async fn validate_save(pipeline: &Pipeline) -> Result<()> {
     authorize(&pipeline.org, &[execution], None).await
 }
 
+/// [`validate_save`] answered as a 403; callers run it before the stream-in-use check, whose
+/// answer would reveal other pipelines.
+pub(super) async fn check_save(pipeline: &Pipeline) -> Result<(), PipelineError> {
+    validate_save(pipeline).await.map_err(|_| refusal())
+}
+
 /// Checked before the pipeline is read, so a refusal never reveals whether it exists.
-pub async fn authorize_update(org: &str, id: &str) -> Result<()> {
+async fn authorize_update(org: &str, id: &str) -> Result<()> {
     if !infra::rbac::enabled() {
         return Ok(());
     }
     let subject = infra::rbac::caller::current_subject().await?;
     let target = Resource::new(ResourceKind::Pipeline, id);
     infra::rbac::authorize_subject(&subject, org, Action::Write, target).await
+}
+
+/// [`authorize_update`] answered as a 403.
+pub(super) async fn check_update(org: &str, id: &str) -> Result<(), PipelineError> {
+    authorize_update(org, id).await.map_err(|_| refusal())
 }
 
 pub async fn load(org: &str, stream: &str, user: &IngestUser) -> Result<Vec<ExecutablePipeline>> {
@@ -190,7 +272,12 @@ pub async fn load(org: &str, stream: &str, user: &IngestUser) -> Result<Vec<Exec
     Ok(result)
 }
 
-pub(super) async fn validate_execution(org: &str, context: &ScopedContext) -> Result<()> {
+pub(super) async fn validate_execution(org: &str, context: Option<&ScopedContext>) -> Result<()> {
+    if !infra::rbac::enabled() {
+        return Ok(());
+    }
+    let context =
+        context.ok_or_else(|| anyhow::anyhow!("Pipeline execution has no scoped identity"))?;
     let stored = infra::pipeline::execution::by_id(org, &context.execution.pipeline.id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("Pipeline no longer exists"))?;
@@ -202,9 +289,12 @@ pub(super) async fn validate_execution(org: &str, context: &ScopedContext) -> Re
 }
 
 pub(super) fn validate_outputs(
-    context: &ScopedContext,
+    context: Option<&ScopedContext>,
     outputs: impl Iterator<Item = StreamParams>,
 ) -> Result<()> {
+    let Some(context) = context else {
+        return Ok(());
+    };
     let allowed = destination_resources(&context.execution.pipeline)?;
     for output in outputs {
         ensure!(
@@ -213,6 +303,14 @@ pub(super) fn validate_outputs(
                 && allowed.contains(&Resource::stream("logs", &output.stream_name)),
             "Unapproved pipeline output"
         );
+    }
+    Ok(())
+}
+
+/// A scoped run fails whole instead of storing a partial result.
+pub(super) fn fail_run(reason: impl std::fmt::Display) -> Result<()> {
+    if infra::rbac::enabled() {
+        bail!("{reason}");
     }
     Ok(())
 }
@@ -255,6 +353,12 @@ async fn authorize(
         }
     }
     infra::rbac::authorize_pipeline_permissions(org, &permissions).await
+}
+
+fn refusal() -> PipelineError {
+    PipelineError::Refused(Refusal::new(common::meta::http::HttpResponse::forbidden(
+        infra::rbac::DENIED_MESSAGE,
+    )))
 }
 
 fn destination_resources(pipeline: &Pipeline) -> Result<Vec<Resource>> {
@@ -323,6 +427,57 @@ mod tests {
         );
     }
 
+    #[test]
+    fn rbac_enable_keeps_the_identity_the_pipeline_was_saved_with() {
+        crate::ssrf_test_support::isolated(
+            concat!(
+                module_path!(),
+                "::rbac_enable_keeps_the_identity_the_pipeline_was_saved_with"
+            ),
+            &[("ZO_RBAC_ENABLED", "true")],
+            || async {
+                use infra::rbac::caller::{Caller, scope};
+                if !crate::pipeline::tests::meta_store().await {
+                    return;
+                }
+                let pipeline = Pipeline {
+                    id: "rbac_keep_pl".into(),
+                    org: "test_org".into(),
+                    name: "rbac_keep_pl".into(),
+                    source: PipelineSource::Realtime(StreamParams::default()),
+                    nodes: vec![],
+                    edges: vec![],
+                    ..local()
+                };
+                let as_subject = |name: &str| Caller::Subject(name.to_string());
+                let recorded = || async {
+                    let row = infra::pipeline::execution::by_id("test_org", "rbac_keep_pl").await;
+                    row.unwrap().unwrap().subject
+                };
+                let save = crate::pipeline::db::set(&pipeline);
+                scope(as_subject("saver"), save).await.unwrap().unwrap();
+                let toggle =
+                    crate::pipeline::enable_pipeline("test_org", &pipeline.id, false, false);
+                scope(as_subject("toggler"), toggle).await.unwrap().unwrap();
+                // A background caller, such as a scheduler pause, has no caller at all.
+                crate::pipeline::enable_pipeline("test_org", &pipeline.id, true, false)
+                    .await
+                    .unwrap();
+                assert_eq!(recorded().await.as_deref(), Some("saver"));
+                let save = crate::pipeline::db::set(&pipeline);
+                scope(as_subject("toggler"), save).await.unwrap().unwrap();
+                assert_eq!(
+                    recorded().await.as_deref(),
+                    Some("toggler"),
+                    "a save replaces it"
+                );
+                crate::pipeline::delete_pipeline(&pipeline.id)
+                    .await
+                    .unwrap();
+            },
+        );
+    }
+
     #[tokio::test]
     async fn internal_jobs_ingest_without_grants_and_run_no_pipelines() {
         let job = IngestUser::SystemJob(ingestion_common::SystemJobType::SelfReporting);
@@ -372,7 +527,7 @@ mod tests {
         };
         assert!(
             validate_outputs(
-                &context,
+                Some(&context),
                 [StreamParams::new("org", "unapproved", StreamType::Logs)].into_iter()
             )
             .is_err()

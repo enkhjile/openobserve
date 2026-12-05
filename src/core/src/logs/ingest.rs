@@ -328,16 +328,8 @@ async fn ingest_inner(
     if stream_name.is_empty() {
         return Err(Error::IngestionError("Stream name is empty".to_string()));
     }
-    let scoped_pipelines = if infra::rbac::enabled() {
-        if is_derived && !matches!(user, IngestUser::SystemJob(_)) {
-            return Err(infra::rbac::denied(
-                "Derived ingestion requires a scoped adapter",
-            ));
-        }
-        Some(crate::pipeline::rbac::authorize_log_destinations(org_id, &stream_name, &user).await?)
-    } else {
-        None
-    };
+    let (user, scoped) =
+        crate::pipeline::rbac::scoped_logs(org_id, &stream_name, user, is_derived).await?;
     // Internal writers pass the same test as the rollup write guard below.
     #[cfg(feature = "enterprise")]
     let platform_write = {
@@ -395,21 +387,13 @@ async fn ingest_inner(
         derived_streams.insert(stream_name.to_string());
     }
 
-    let (needs, bulk_columnar) = if let Some(pipelines) = scoped_pipelines {
-        (
-            StreamRecordNeeds::with_pipelines(
-                StreamParams::new(org_id, &stream_name, stream_type),
-                pipelines,
-            )
-            .await,
+    let stream_param = StreamParams::new(org_id, &stream_name, stream_type);
+    let (needs, bulk_columnar) = match scoped {
+        Some(pipelines) => (
+            StreamRecordNeeds::with_pipelines(stream_param, pipelines).await,
             None,
-        )
-    } else {
-        request_needs(
-            StreamParams::new(org_id, &stream_name, stream_type),
-            bulk_plan,
-        )
-        .await
+        ),
+        None => request_needs(stream_param, bulk_plan).await,
     };
     // JsonColumnar::plan already refuses the fast path for streams SDR acts on.
     let needs_json_records = extend_json.is_some() || needs.json_records(&stream_name);
@@ -626,9 +610,7 @@ async fn ingest_inner(
             }
             match pl_result {
                 Err(e) => {
-                    if infra::rbac::enabled() {
-                        return Err(infra::rbac::denied(e));
-                    }
+                    crate::pipeline::rbac::fail_closed(&e)?;
                     log::error!(
                         "[Pipeline] for stream {org_id}/{stream_name}: Batch execution error: {e}.",
                     );

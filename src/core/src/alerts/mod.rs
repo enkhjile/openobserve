@@ -105,7 +105,6 @@ pub trait QueryConditionExt: Sync + Send + 'static {
         search_type: Option<SearchEventType>,
         search_event_context: Option<SearchEventContext>,
         trace_id: Option<String>,
-        execution_subject: Option<&str>,
     ) -> Result<TriggerEvalResults, anyhow::Error>;
 }
 
@@ -115,9 +114,7 @@ impl QueryConditionExt for QueryCondition {
         &self,
         row: Option<&Map<String, Value>>,
     ) -> Result<TriggerEvalResults, anyhow::Error> {
-        if infra::rbac::enabled() {
-            return Err(alert::AlertError::PermissionDenied.into());
-        }
+        rbac::deny_unscoped()?;
         let now = Utc::now().timestamp_micros();
         let mut eval_results = TriggerEvalResults {
             end_time: now,
@@ -150,19 +147,8 @@ impl QueryConditionExt for QueryCondition {
         search_type: Option<SearchEventType>,
         search_event_context: Option<SearchEventContext>,
         trace_id: Option<String>,
-        execution_subject: Option<&str>,
     ) -> Result<TriggerEvalResults, anyhow::Error> {
-        if infra::rbac::enabled() {
-            rbac::validate_query(self)?;
-            let subject = execution_subject.ok_or(alert::AlertError::PermissionDenied)?;
-            search::rbac::authorize_subject(
-                self.sql.as_deref().unwrap_or_default(),
-                org_id,
-                stream_type,
-                subject,
-            )
-            .await?;
-        }
+        rbac::authorize_query(self, org_id, stream_type).await?;
         let trace_id = trace_id.unwrap_or_else(ider::generate_trace_id);
         // create context with trace_id
         let eval_span = setup_tracing_with_trace_id(
@@ -630,7 +616,7 @@ impl QueryConditionExt for QueryCondition {
                 "evaluate_scheduled trace_id: {trace_id}, begin to call SearchService::search, {req:?}"
             );
             // SearchService::search(&trace_id, org_id, stream_type, None, &req).await
-            let search = SearchService::grpc_search::grpc_search(
+            SearchService::grpc_search::grpc_search(
                 &trace_id,
                 org_id,
                 stream_type,
@@ -638,16 +624,8 @@ impl QueryConditionExt for QueryCondition {
                 &req,
                 Some(RoleGroup::Background),
             )
-            .instrument(eval_span);
-            if infra::rbac::enabled() {
-                let subject = execution_subject.ok_or(alert::AlertError::PermissionDenied)?;
-                let caller = infra::rbac::caller::Caller::Subject(subject.to_owned());
-                infra::rbac::caller::scope(caller, search)
-                    .await
-                    .map_err(|_| alert::AlertError::PermissionDenied)?
-            } else {
-                search.await
-            }
+            .instrument(eval_span)
+            .await
         };
 
         // Resp hits can be of two types -

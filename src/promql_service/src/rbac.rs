@@ -68,6 +68,54 @@ pub async fn guard(req: &proto::cluster_rpc::MetricsQueryRequest) -> Result<()> 
     authorize(req.rbac_subject.as_deref(), &req.org_id, &query.query).await
 }
 
+/// The subject a metrics search runs as after its query is authorized; `None` with RBAC off.
+pub async fn search_subject(
+    org: &str,
+    req: &crate::MetricsQueryRequest,
+    user_email: &str,
+) -> Result<Option<String>> {
+    if !infra::rbac::enabled() {
+        return Ok(None);
+    }
+    if req.query_exemplars
+        || req.search_type == Some(config::meta::search::SearchEventType::Download)
+    {
+        return Err(denied("Metrics operation requires a scoped adapter"));
+    }
+    let subject = infra::rbac::user_subject(user_email)
+        .await
+        .map_err(denied)?;
+    authorize(Some(&subject), org, &req.query).await?;
+    Ok(Some(subject))
+}
+
+/// Query on the metric stream a PromQL scan reads, as the subject the request carried.
+pub async fn authorize_scan(
+    subject: Option<&str>,
+    org: &str,
+    stream: &str,
+) -> datafusion::error::Result<()> {
+    if !infra::rbac::enabled() {
+        return Ok(());
+    }
+    let subject = subject.ok_or_else(|| {
+        datafusion::error::DataFusionError::Execution("Metrics identity required".into())
+    })?;
+    infra::rbac::authorize_subject(
+        subject,
+        org,
+        infra::rbac::Action::Query,
+        infra::rbac::Resource::stream("metrics", stream),
+    )
+    .await
+    .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))
+}
+
+/// The raw-data RPC has no per-metric adapter, so RBAC refuses it outright.
+pub fn refuse_data() -> Result<()> {
+    infra::rbac::refuse_when_enabled("PromQL RPC requires a scoped RBAC execution adapter")
+}
+
 pub fn denied(message: impl std::fmt::Display) -> Error {
     infra::rbac::denied(message)
 }

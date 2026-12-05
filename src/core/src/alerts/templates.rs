@@ -58,7 +58,7 @@ pub(crate) fn resolve_kind(
     }
 }
 
-// Legacy root fallback must not cross organization boundaries under RBAC.
+// Only root may reach a shared `default` template through another org's path.
 pub(crate) fn write_org(
     path_org: &str,
     existing_org: &str,
@@ -148,6 +148,9 @@ pub async fn save(
             // shadow or conflict with the system-managed record.
             return Err(TemplateError::ReservedName(template.name.clone()));
         }
+        // Updates are allowed for root (internal ops / self-hosted admins);
+        // all other callers get a 403. The `prebuilt_default` row mirrors code
+        // and stay read only for root too: the seeder owns them.
         if !is_root || infra::rbac::enabled() || is_compiled_default_name(&template.name) {
             return Err(TemplateError::PrebuiltReadOnly(template.name.clone()));
         }
@@ -169,12 +172,9 @@ pub async fn save(
         }
     };
 
-    db::alerts::templates::ensure_rbac_local_mutation(&template.org_id, &template.name).await?;
     let existing_kind = existing.as_ref().map(|e| e.kind);
     template.kind = resolve_kind(requested_kind, existing_kind, create);
-    if infra::rbac::enabled() && template.kind != TemplateKind::Custom {
-        return Err(TemplateError::AuthorizationDenied);
-    }
+    super::rbac::authorize_template_save(&template).await?;
     // Before the content parse below, so an oversized new draft is not parsed.
     template.body = limit_body(
         std::mem::take(&mut template.body),
@@ -345,7 +345,7 @@ pub(crate) fn describe_bindings(bindings: &[Binding], caller_org: &str, is_root:
     parts.join(", ")
 }
 
-// Legacy default bindings span organizations; enabled RBAC usage stays within the owner.
+/// A `default` template is shared, so its bindings are looked up in every org.
 fn binding_scope(org_id: &str) -> Option<&str> {
     (infra::rbac::enabled() || org_id != DEFAULT_ORG).then_some(org_id)
 }

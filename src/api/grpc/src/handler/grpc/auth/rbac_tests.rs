@@ -40,7 +40,7 @@ fn rbac_scoped_otlp_logs_requires_the_callers_own_credential() {
         request
     };
     if std::env::var_os("O2_OTLP_LOGS_RBAC_CHILD").is_none() {
-        assert!(check_otlp_logs_auth(internal()).is_ok());
+        assert!(check_otlp_auth(internal()).is_ok());
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -55,7 +55,7 @@ fn rbac_scoped_otlp_logs_requires_the_callers_own_credential() {
         return;
     }
     assert!(infra::rbac::enabled());
-    let status = check_otlp_logs_auth(internal()).unwrap_err();
+    let status = check_otlp_auth(internal()).unwrap_err();
     assert_eq!(status.code(), tonic::Code::PermissionDenied);
     let mut forged = basic_request(
         "auth-otlp-rbac",
@@ -65,7 +65,7 @@ fn rbac_scoped_otlp_logs_requires_the_callers_own_credential() {
     forged
         .metadata_mut()
         .insert("user_id", "root@example.com".parse().unwrap());
-    let verified = check_otlp_logs_auth(forged).unwrap();
+    let verified = check_otlp_auth(forged).unwrap();
     assert_eq!(user_ids(&verified), ["collector@example.com"]);
 }
 

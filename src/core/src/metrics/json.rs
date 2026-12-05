@@ -477,6 +477,7 @@ pub async fn ingest(
 
     let window = ingest::IngestWindow::now();
     let reader: Vec<json::Value> = json::from_slice(&body)?;
+    let user = crate::pipeline::rbac::verified_user(user);
     for name in super::rbac::authorize_batch(org_id, stream_name, &reader, &user).await? {
         lookups.pipelines.insert(name, Vec::new());
     }

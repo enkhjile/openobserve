@@ -13,12 +13,48 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+use std::future::Future;
+
 use anyhow::{Result, ensure};
-use config::meta::alerts::{
-    QueryCondition, QueryType,
-    alert::{Alert, AlertTypeFilter},
+use config::meta::{
+    alerts::{
+        QueryCondition, QueryType, TriggerEvalResults,
+        alert::{Alert, AlertTypeFilter},
+    },
+    destinations::{Destination, DestinationType, Module, Template, TemplateKind},
+    stream::StreamType,
 };
-use infra::rbac::{Action, Resource, ResourceKind};
+use db::alerts::{destinations::DestinationError, templates::TemplateError};
+use infra::rbac::{Action, Resource, ResourceKind, caller::Caller};
+
+use super::alert::AlertError;
+
+tokio::task_local! {
+    // Only [`RunAsExecutionSubject`] sets it, so a derived stream, which records no identity, is
+    // refused even inside another caller's scope.
+    static EXECUTION_SUBJECT: String;
+}
+
+/// Chained onto a scheduled evaluation to run its query as the alert's recorded identity.
+pub trait RunAsExecutionSubject:
+    Future<Output = Result<TriggerEvalResults>> + Send + Sized
+{
+    fn run_as_execution_subject(self, alert: &Alert) -> impl Future<Output = Self::Output> + Send {
+        let subject = alert.execution_subject.clone();
+        async move {
+            if !infra::rbac::enabled() {
+                return self.await;
+            }
+            let subject = subject.ok_or(AlertError::PermissionDenied)?;
+            let marked = EXECUTION_SUBJECT.scope(subject.clone(), self);
+            infra::rbac::caller::scope(Caller::Subject(subject), marked)
+                .await
+                .map_err(|_| AlertError::PermissionDenied)?
+        }
+    }
+}
+
+impl<F: Future<Output = Result<TriggerEvalResults>> + Send> RunAsExecutionSubject for F {}
 
 pub fn validate_query(query: &QueryCondition) -> Result<()> {
     ensure!(
@@ -136,6 +172,124 @@ pub async fn authorize_execution(alert: &Alert) -> Result<Vec<Resource>> {
     )
     .await?;
     Ok(sources)
+}
+
+/// Paths with no scoped adapter (real-time evaluation, recovery notices) refuse under RBAC.
+pub fn deny_unscoped() -> Result<(), AlertError> {
+    if infra::rbac::enabled() {
+        return Err(AlertError::PermissionDenied);
+    }
+    Ok(())
+}
+
+/// The scheduled query check, as the identity [`RunAsExecutionSubject`] recorded.
+pub async fn authorize_query(
+    query: &QueryCondition,
+    org: &str,
+    stream_type: StreamType,
+) -> Result<()> {
+    if !infra::rbac::enabled() {
+        return Ok(());
+    }
+    validate_query(query)?;
+    let subject = EXECUTION_SUBJECT
+        .try_with(Clone::clone)
+        .map_err(|_| AlertError::PermissionDenied)?;
+    let sql = query.sql.as_deref().unwrap_or_default();
+    search::rbac::authorize_subject(sql, org, stream_type, &subject).await?;
+    Ok(())
+}
+
+pub async fn authorize_evaluation(alert: &Alert) -> Result<()> {
+    if infra::rbac::enabled() {
+        authorize_execution(alert).await?;
+    }
+    Ok(())
+}
+
+/// The sources a notification is approved for; `None` with RBAC off.
+pub async fn notification_sources(alert: &Alert) -> Result<Option<Vec<Resource>>, AlertError> {
+    if !infra::rbac::enabled() {
+        return Ok(None);
+    }
+    let sources = authorize_execution(alert)
+        .await
+        .map_err(|_| AlertError::PermissionDenied)?;
+    Ok(Some(sources))
+}
+
+/// A destination for one send; the outer error refuses the whole notification.
+pub async fn resolve_destination(
+    alert: &Alert,
+    scoped: &Option<Vec<Resource>>,
+    name: &str,
+) -> Result<Result<(Destination, Option<Template>), DestinationError>, AlertError> {
+    let Some(sources) = scoped else {
+        return Ok(super::destinations::get_with_template(&alert.org_id, name).await);
+    };
+    let approved = approved_destination(alert, sources, name)
+        .await
+        .map_err(|_| AlertError::PermissionDenied)?;
+    if !approved
+        .1
+        .as_ref()
+        .is_some_and(|template| template.kind == TemplateKind::Custom)
+    {
+        return Err(AlertError::PermissionDenied);
+    }
+    Ok(Ok(approved))
+}
+
+/// Fails unless the destination approved for the snapshot is still the one about to be sent to.
+pub async fn recheck_dispatch(
+    alert: &Alert,
+    destination_name: &str,
+    destination_id: &str,
+    dest_type: &DestinationType,
+    template: &Template,
+) -> Result<()> {
+    if !infra::rbac::enabled() {
+        return Ok(());
+    }
+    let sources = authorize_execution(alert).await?;
+    let (current, current_template) =
+        approved_destination(alert, &sources, destination_name).await?;
+    let Module::Alert {
+        destination_type, ..
+    } = current.module
+    else {
+        return Err(AlertError::PermissionDenied.into());
+    };
+    ensure!(
+        current.id.map(|id| id.to_string()).as_deref() == Some(destination_id)
+            && serde_json::to_value(&destination_type)? == serde_json::to_value(dest_type)?
+            && serde_json::to_value(current_template)? == serde_json::to_value(Some(template))?,
+        "Destination approval changed before dispatch"
+    );
+    Ok(())
+}
+
+/// A template save under RBAC: an org-local custom template only.
+pub async fn authorize_template_save(template: &Template) -> Result<(), TemplateError> {
+    db::alerts::templates::ensure_rbac_local_mutation(&template.org_id, &template.name).await?;
+    if infra::rbac::enabled() && template.kind != TemplateKind::Custom {
+        return Err(TemplateError::AuthorizationDenied);
+    }
+    Ok(())
+}
+
+/// The destination approved for the alert's recorded subject.
+async fn approved_destination(
+    alert: &Alert,
+    sources: &[Resource],
+    name: &str,
+) -> Result<(Destination, Option<Template>)> {
+    let subject = alert
+        .execution_subject
+        .as_deref()
+        .ok_or(AlertError::PermissionDenied)?;
+    infra::rbac::authorized_alert_destination_with_template(subject, &alert.org_id, sources, name)
+        .await
 }
 
 #[cfg(test)]
