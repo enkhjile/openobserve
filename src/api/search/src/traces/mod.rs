@@ -72,10 +72,7 @@ pub(crate) async fn check_stream_permissions(
     stream_name: &str,
     user_id: &str,
 ) -> Option<Response> {
-    if infra::rbac::authorize_trace_query(user_id, org_id, stream_name)
-        .await
-        .is_err()
-    {
+    if !::search::rbac::can_query(user_id, org_id, StreamType::Traces, stream_name).await {
         return Some(MetaHttpResponse::forbidden(
             "Access denied by organization RBAC policy",
         ));

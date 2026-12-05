@@ -227,17 +227,9 @@ pub async fn resolve_destination(
     let Some(sources) = scoped else {
         return Ok(super::destinations::get_with_template(&alert.org_id, name).await);
     };
-    let approved = infra::rbac::authorized_alert_destination_with_template(
-        alert
-            .execution_subject
-            .as_deref()
-            .ok_or(AlertError::PermissionDenied)?,
-        &alert.org_id,
-        sources,
-        name,
-    )
-    .await
-    .map_err(|_| AlertError::PermissionDenied)?;
+    let approved = approved_destination(alert, sources, name)
+        .await
+        .map_err(|_| AlertError::PermissionDenied)?;
     if !approved
         .1
         .as_ref()
@@ -260,16 +252,8 @@ pub async fn recheck_dispatch(
         return Ok(());
     }
     let sources = authorize_execution(alert).await?;
-    let (current, current_template) = infra::rbac::authorized_alert_destination_with_template(
-        alert
-            .execution_subject
-            .as_deref()
-            .ok_or(AlertError::PermissionDenied)?,
-        &alert.org_id,
-        &sources,
-        destination_name,
-    )
-    .await?;
+    let (current, current_template) =
+        approved_destination(alert, &sources, destination_name).await?;
     let Module::Alert {
         destination_type, ..
     } = current.module
@@ -292,6 +276,20 @@ pub async fn authorize_template_save(template: &Template) -> Result<(), Template
         return Err(TemplateError::AuthorizationDenied);
     }
     Ok(())
+}
+
+/// The destination approved for the alert's recorded subject.
+async fn approved_destination(
+    alert: &Alert,
+    sources: &[Resource],
+    name: &str,
+) -> Result<(Destination, Option<Template>)> {
+    let subject = alert
+        .execution_subject
+        .as_deref()
+        .ok_or(AlertError::PermissionDenied)?;
+    infra::rbac::authorized_alert_destination_with_template(subject, &alert.org_id, sources, name)
+        .await
 }
 
 #[cfg(test)]

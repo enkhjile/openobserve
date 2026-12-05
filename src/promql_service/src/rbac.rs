@@ -113,12 +113,7 @@ pub async fn authorize_scan(
 
 /// The raw-data RPC has no per-metric adapter, so RBAC refuses it outright.
 pub fn refuse_data() -> Result<()> {
-    if infra::rbac::enabled() {
-        return Err(denied(
-            "PromQL RPC requires a scoped RBAC execution adapter",
-        ));
-    }
-    Ok(())
+    infra::rbac::refuse_when_enabled("PromQL RPC requires a scoped RBAC execution adapter")
 }
 
 pub fn denied(message: impl std::fmt::Display) -> Error {

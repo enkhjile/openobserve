@@ -47,7 +47,7 @@ pub(crate) async fn export<R>(
     } else {
         None
     };
-    let denied = || Status::permission_denied("Access denied by organization RBAC policy");
+    let denied = || Status::permission_denied(infra::rbac::DENIED_MESSAGE);
     let result = match principal {
         Some(principal) => caller::scope(Caller::Token(principal), export)
             .await

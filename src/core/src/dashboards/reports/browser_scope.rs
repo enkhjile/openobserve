@@ -163,20 +163,18 @@ impl Drop for BrowserScope {
 /// The RBAC side of one report render; every step is a no-op for an unscoped report.
 pub(super) struct Render {
     guard: Option<BrowserScope>,
-    scope: Option<Scope>,
-    profile: Option<tempfile::TempDir>,
+    scoped: Option<(Scope, tempfile::TempDir)>,
 }
 
 impl Render {
     pub fn new(scope: Option<&Scope>) -> Result<Self, GenerateReportError> {
-        let profile = match scope {
-            Some(_) => Some(tempfile::tempdir().map_err(|_| denied())?),
-            None => None,
-        };
+        let scoped = scope
+            .map(|scope| Ok((scope.clone(), tempfile::tempdir()?)))
+            .transpose()
+            .map_err(|_: std::io::Error| denied())?;
         Ok(Self {
             guard: None,
-            scope: scope.cloned(),
-            profile,
+            scoped,
         })
     }
 
@@ -185,8 +183,8 @@ impl Render {
         &self,
         default: impl Future<Output = &'static Option<BrowserConfig>>,
     ) -> Result<BrowserConfig, GenerateReportError> {
-        match &self.profile {
-            Some(profile) => launch_config(profile.path()).map_err(|_| denied()),
+        match &self.scoped {
+            Some((_, profile)) => launch_config(profile.path()).map_err(|_| denied()),
             None => Ok(default.await.as_ref().unwrap().clone()),
         }
     }
@@ -197,7 +195,7 @@ impl Render {
         browser: &Browser,
         url: &str,
     ) -> Result<Page, GenerateReportError> {
-        let Some(scope) = self.scope.clone() else {
+        let Some(scope) = self.scoped.as_ref().map(|(scope, _)| scope.clone()) else {
             return Ok(browser.new_page(url).await?);
         };
         let page = browser.new_page("about:blank").await?;
@@ -219,7 +217,7 @@ impl Render {
 
     /// A scoped render never delivers a partially loaded dashboard.
     pub async fn refuse_partial(&self, browser: &mut Browser) -> Result<(), GenerateReportError> {
-        if self.scope.is_some() {
+        if self.scoped.is_some() {
             browser.close().await?;
             return Err(denied());
         }

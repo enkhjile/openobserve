@@ -38,11 +38,14 @@ async fn values(stream: &str) -> StatusCode {
         .body(Body::from(body.to_string()))
         .unwrap();
     let app = Router::new().route("/{org_id}/_values_stream", post(super::values_http2_stream));
-    infra::rbac::caller::scope_user(VIEWER, app.oneshot(request))
-        .await
-        .unwrap()
-        .unwrap()
-        .status()
+    infra::rbac::caller::scope(
+        infra::rbac::caller::Caller::User(VIEWER.into()),
+        app.oneshot(request),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .status()
 }
 
 async fn fixture() {

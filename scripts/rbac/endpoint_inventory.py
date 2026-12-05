@@ -97,7 +97,7 @@ def external_routes():
     for path, prefix, mount in filter(None, (EXTERNAL_ROUTERS[name] for name in sorted(merged))):
         if mount not in source:
             raise SystemExit(f"{path} is no longer mounted as `{mount}`; update its prefix")
-        text = (ROOT / path).read_text().split("\n#[cfg(test)]\nmod tests {")[0]
+        text = (ROOT / path).read_text()
         for found in re.finditer(r"\.route\(", text):
             arguments = call_arguments(text, found.end() - 1)
             route = re.match(r'\s*"([^"]+)"\s*,', arguments)

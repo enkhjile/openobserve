@@ -43,6 +43,9 @@ use crate::{
     },
 };
 
+/// Every RBAC refusal a client sees, whichever check failed.
+pub const DENIED_MESSAGE: &str = "Access denied by organization RBAC policy";
+
 pub fn enabled() -> bool {
     config::get_config().common.rbac_enabled
 }
@@ -52,6 +55,14 @@ pub fn denied(reason: impl std::fmt::Display) -> crate::errors::Error {
     crate::errors::Error::ErrorCode(crate::errors::ErrorCodes::AuthorizationDenied(
         reason.to_string(),
     ))
+}
+
+/// Refuses work that has no scoped RBAC path while RBAC is on.
+pub fn refuse_when_enabled(reason: impl std::fmt::Display) -> crate::errors::Result<()> {
+    if enabled() {
+        return Err(denied(reason));
+    }
+    Ok(())
 }
 
 /// A password belongs to the global identity: only a verified self-update may change it.
@@ -75,7 +86,7 @@ pub fn is_denied(error: &crate::errors::Error) -> bool {
 /// The text a client sees for `error`; a denial never reveals which check failed.
 pub fn public_message(error: &crate::errors::Error) -> String {
     if is_denied(error) {
-        "Access denied by organization RBAC policy".to_string()
+        DENIED_MESSAGE.to_string()
     } else {
         error.to_string()
     }
@@ -159,17 +170,6 @@ pub async fn authorize_user(
     }
     let subject = user_subject(email).await?;
     authorize_subject(&subject, organization, action, resource).await
-}
-
-/// Query on a trace stream, the grant every trace read helper needs.
-pub async fn authorize_trace_query(email: &str, organization: &str, stream: &str) -> Result<()> {
-    authorize_user(
-        email,
-        organization,
-        Action::Query,
-        Resource::stream("traces", stream),
-    )
-    .await
 }
 
 pub async fn authorize_subject(

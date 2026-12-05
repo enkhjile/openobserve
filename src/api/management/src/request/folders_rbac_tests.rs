@@ -59,10 +59,13 @@ async fn call(method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Valu
         .header("user_id", EDITOR)
         .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
         .unwrap();
-    let response = infra::rbac::caller::scope_user(EDITOR, app().oneshot(request))
-        .await
-        .unwrap()
-        .unwrap();
+    let response = infra::rbac::caller::scope(
+        infra::rbac::caller::Caller::User(EDITOR.into()),
+        app().oneshot(request),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await

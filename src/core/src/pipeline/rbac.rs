@@ -118,7 +118,7 @@ pub async fn authorize_ingest(org: &str, user: &IngestUser, resources: &[Resourc
 }
 
 /// Authorizes a log destination and every scoped pipeline output for `user`, before any write.
-pub async fn authorize_log_destinations(
+async fn authorize_log_destinations(
     org: &str,
     stream: &str,
     user: &IngestUser,
@@ -164,12 +164,9 @@ pub async fn scoped_otlp_logs(
     stream: &str,
     user_email: &str,
 ) -> infra::errors::Result<(String, Option<Vec<ExecutablePipeline>>)> {
-    if !infra::rbac::enabled() {
-        return Ok((user_email.to_owned(), None));
-    }
-    let user = verified_user(IngestUser::User(user_email.to_owned()));
-    let pipelines = authorize_log_destinations(org, stream, &user).await?;
-    Ok((attributed_user(Some(&user), user_email), Some(pipelines)))
+    let user = IngestUser::User(user_email.to_owned());
+    let (user, pipelines) = scoped_logs(org, stream, user, false).await?;
+    Ok((attributed_user(Some(&user), user_email), pipelines))
 }
 
 /// Under RBAC an org token is attributed to its verified row, never the Basic username it sent.
@@ -199,13 +196,10 @@ pub async fn trace_write_denied(
 
 /// A failed pipeline run refuses the whole scoped write instead of storing partial results.
 pub fn fail_closed(error: impl std::fmt::Display) -> infra::errors::Result<()> {
-    if infra::rbac::enabled() {
-        return Err(infra::rbac::denied(error));
-    }
-    Ok(())
+    infra::rbac::refuse_when_enabled(error)
 }
 
-pub async fn validate_save(pipeline: &Pipeline) -> Result<()> {
+async fn validate_save(pipeline: &Pipeline) -> Result<()> {
     if !infra::rbac::enabled() {
         return Ok(());
     }
@@ -229,7 +223,7 @@ pub(super) async fn check_save(pipeline: &Pipeline) -> Result<(), PipelineError>
 }
 
 /// Checked before the pipeline is read, so a refusal never reveals whether it exists.
-pub async fn authorize_update(org: &str, id: &str) -> Result<()> {
+async fn authorize_update(org: &str, id: &str) -> Result<()> {
     if !infra::rbac::enabled() {
         return Ok(());
     }
@@ -363,7 +357,7 @@ async fn authorize(
 
 fn refusal() -> PipelineError {
     PipelineError::Refused(Refusal::new(common::meta::http::HttpResponse::forbidden(
-        "Access denied by organization RBAC policy",
+        infra::rbac::DENIED_MESSAGE,
     )))
 }
 

@@ -46,14 +46,6 @@ pub async fn scope<F: Future>(caller: Caller, fut: F) -> Result<F::Output> {
     }
 }
 
-/// [`scope`] for a verified user; with RBAC disabled it runs `fut` without copying `email`.
-pub async fn scope_user<F: Future>(email: &str, fut: F) -> Result<F::Output> {
-    if !super::enabled() {
-        return Ok(fut.await);
-    }
-    scope(Caller::User(email.to_owned()), fut).await
-}
-
 /// `fut` carrying the caller of the task that creates it, for work handed to `tokio::spawn`.
 pub fn inherit<F: Future>(fut: F) -> impl Future<Output = F::Output> {
     let caller = current();
@@ -80,18 +72,24 @@ pub fn current() -> Option<Caller> {
 
 /// The current caller's subject when a trusted boundary already resolved it.
 pub fn subject() -> Option<String> {
-    match current()? {
-        Caller::Subject(subject) => Some(subject),
-        Caller::User(_) | Caller::Token(_) => None,
-    }
+    CALLER
+        .try_with(|caller| match caller {
+            Caller::Subject(subject) => Some(subject.clone()),
+            Caller::User(_) | Caller::Token(_) => None,
+        })
+        .ok()
+        .flatten()
 }
 
 /// The org ingestion token the current request authenticated with.
 pub fn token() -> Option<OrgIngestionPrincipal> {
-    match current()? {
-        Caller::Token(principal) => Some(principal),
-        Caller::User(_) | Caller::Subject(_) => None,
-    }
+    CALLER
+        .try_with(|caller| match caller {
+            Caller::Token(principal) => Some(principal.clone()),
+            Caller::User(_) | Caller::Subject(_) => None,
+        })
+        .ok()
+        .flatten()
 }
 
 /// The current caller's stable policy subject; no caller denies.
@@ -125,14 +123,6 @@ pub async fn retain_allowed<T>(
         return Ok(items);
     }
     super::retain_allowed(&user_email()?, organization, action, items, resource).await
-}
-
-/// [`super::authorize_user`] for the request's verified user.
-pub async fn authorize(organization: &str, action: Action, resource: Resource) -> Result<()> {
-    if !super::enabled() {
-        return Ok(());
-    }
-    super::authorize_user(&user_email()?, organization, action, resource).await
 }
 
 /// The verified email of the request's user; any other caller is denied.

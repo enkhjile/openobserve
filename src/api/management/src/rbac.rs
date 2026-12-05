@@ -24,7 +24,7 @@ use config::meta::{
 };
 use db::folders::FolderError;
 use infra::{
-    rbac::{Action, Resource, ResourceKind},
+    rbac::{Action, DENIED_MESSAGE, Resource, ResourceKind},
     table::alert_composites::CompositeWithChildren,
 };
 
@@ -33,7 +33,6 @@ use crate::{
     models::alerts::requests::MoveAlertsRequestBody,
 };
 
-const DENIED: &str = "Access denied by organization RBAC policy";
 const UNAVAILABLE: &str = "Organization RBAC policy is unavailable";
 
 /// Object IDs a caller may read; `None` when RBAC is off or a wildcard grant covers the kind.
@@ -42,10 +41,10 @@ pub(crate) struct Readable(Option<BTreeSet<String>>);
 impl Readable {
     /// The readable IDs of the request's verified caller.
     pub(crate) async fn of_caller(org_id: &str, kind: ResourceKind) -> Result<Self, Response> {
-        match infra::rbac::caller::readable_object_ids(org_id, kind).await {
-            Ok(ids) => Ok(Self(ids)),
-            Err(_) => Err(MetaHttpResponse::forbidden(DENIED)),
-        }
+        infra::rbac::caller::readable_object_ids(org_id, kind)
+            .await
+            .map(Self)
+            .map_err(|_| MetaHttpResponse::forbidden(DENIED_MESSAGE))
     }
 
     pub(crate) async fn of_user(
@@ -53,10 +52,10 @@ impl Readable {
         org_id: &str,
         kind: ResourceKind,
     ) -> Result<Self, Response> {
-        match infra::rbac::readable_object_ids(user_id, org_id, kind).await {
-            Ok(ids) => Ok(Self(ids)),
-            Err(_) => Err(MetaHttpResponse::forbidden(DENIED)),
-        }
+        infra::rbac::readable_object_ids(user_id, org_id, kind)
+            .await
+            .map(Self)
+            .map_err(|_| MetaHttpResponse::forbidden(DENIED_MESSAGE))
     }
 
     pub(crate) fn contains(&self, id: &str) -> bool {
@@ -128,7 +127,7 @@ pub(crate) async fn alert_move(org_id: &str, req: &MoveAlertsRequestBody) -> Opt
         return None;
     }
     if !req.anomaly_config_ids.is_empty() {
-        return Some(MetaHttpResponse::forbidden(DENIED));
+        return Some(MetaHttpResponse::forbidden(DENIED_MESSAGE));
     }
     let ids: Vec<String> = req.alert_ids.iter().map(ToString::to_string).collect();
     folder_move(org_id, FolderType::Alerts, &ids, &req.dst_folder_id).await
@@ -228,12 +227,12 @@ async fn folder_move(
     infra::rbac::authorize_folder_move(org_id, folder_type, ids, destination)
         .await
         .err()
-        .map(|_| MetaHttpResponse::forbidden(DENIED))
+        .map(|_| MetaHttpResponse::forbidden(DENIED_MESSAGE))
 }
 
 /// The handlers answer this variant with a 403 carrying its message unchanged.
 fn denied_folder() -> FolderError {
-    FolderError::PermittedFoldersValidator(DENIED.to_owned())
+    FolderError::PermittedFoldersValidator(DENIED_MESSAGE.to_owned())
 }
 
 #[cfg(test)]
