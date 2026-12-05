@@ -245,7 +245,7 @@ tower.workspace = true
 transform.workspace = true
 
 [workspace]
-exclude = ["vendor/chromiumoxide_types", "vendor/rust-embed-for-web-impl"]
+exclude = ["vendor/chromiumoxide_types"]
 members = [
     "src/extensions/rbac",
     "src/api/http",
@@ -616,7 +616,6 @@ zstd = "0.13"
 [patch.crates-io]
 # crates.io 3.5.0 reads past short inputs via _mm_loadu_si128 and trips debug UB checks on x86; 3.5.0-fix adds ogxd/gxhash#118 with unchanged hashes
 gxhash = { git = "https://github.com/openobserve/gxhash", branch = "3.5.0-fix" }
-# 11.4.1 emits one token per embedded byte, so the web crate needs over 20 GB to compile; the copy emits byte strings
 rust-embed-for-web-impl = { path = "vendor/rust-embed-for-web-impl" }
 
 [patch."https://github.com/mattsse/chromiumoxide"]
