@@ -18,6 +18,10 @@ Upstream workflows need runners only upstream has, so `upstream-sync.yml` disabl
 | `upstream-sync.yml` | Mondays 03:17 UTC, on demand, and on push to `main` | Merges upstream `main` into the `sync/upstream` pull request (not on push), and disables workflows outside `KEEP` |
 | `fork-release.yml` | Every pushed `v*` tag, and on demand for an existing tag | Builds `deploy/build/Dockerfile` and pushes it to `ghcr.io/<owner>/openobserve` |
 
+## Patched dependencies
+
+`vendor/rust-embed-for-web-impl` is crates.io 11.4.1 with one change in `src/embed.rs`: embedded files become byte-string literals instead of one token per byte. Without it the `web` crate needs over 20 GB of memory to compile, which breaks image builds on 16–24 GB machines. When upstream bumps `rust-embed-for-web`, copy the new release and reapply the change, or drop the copy if the release fixes it.
+
 ## Upstream sync
 
 One-time setup: create a fine-grained personal access token for this repository only, with read and write access to Contents, Pull requests and Workflows, and store it as the Actions secret `SYNC_TOKEN`. The default `GITHUB_TOKEN` cannot push upstream's workflow changes, and pull requests it opens do not start CI.

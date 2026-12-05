@@ -616,6 +616,7 @@ zstd = "0.13"
 [patch.crates-io]
 # crates.io 3.5.0 reads past short inputs via _mm_loadu_si128 and trips debug UB checks on x86; 3.5.0-fix adds ogxd/gxhash#118 with unchanged hashes
 gxhash = { git = "https://github.com/openobserve/gxhash", branch = "3.5.0-fix" }
+rust-embed-for-web-impl = { path = "vendor/rust-embed-for-web-impl" }
 
 [patch."https://github.com/mattsse/chromiumoxide"]
 chromiumoxide_types = { path = "vendor/chromiumoxide_types" }

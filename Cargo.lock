@@ -11281,8 +11281,6 @@ dependencies = [
 [[package]]
 name = "rust-embed-for-web-impl"
 version = "11.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8527f04d3f734ff9ebab526fcc3e03d61d66386975b2cf898d6b2a221f7dee29"
 dependencies = [
  "brotli 8.0.4",
  "flate2",
