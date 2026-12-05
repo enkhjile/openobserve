@@ -43,7 +43,10 @@ fn every_endpoint_keeps_its_reviewed_rbac_disposition() {
     // The OIDC and RBAC routers are merged from their own files, which the route parser does not
     // read.
     let oidc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/oidc.rs"));
-    let rbac = include_str!("../rbac.rs");
+    let rbac = include_str!("../rbac.rs")
+        .split("\n#[cfg(test)]\nmod tests {")
+        .next()
+        .unwrap();
     let external = [("/auth", oidc), ("/api", rbac)];
     for (prefix, line) in external.iter().flat_map(|(prefix, source)| {
         source

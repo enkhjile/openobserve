@@ -3521,14 +3521,14 @@ pub fn create_app_router(ui_routes: fn(&str) -> Router) -> Router {
 
 /// Every route a non-router node serves itself, without the UI.
 fn local_routes() -> Router {
-    Router::new()
+    let router = Router::new()
         .merge(basic_routes())
         .merge(splunk_collector_routes())
         .nest("/config", config_routes())
         .nest("/api", service_routes())
         .merge(other_service_routes())
-        .merge(proxy_routes(true))
-        .merge(rbac::forwarding_routes())
+        .merge(proxy_routes(true));
+    rbac::with_forwarding_routes(router)
 }
 
 /// Root-only node management routes, before the authentication layers `basic_routes` adds.

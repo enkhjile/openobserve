@@ -69,25 +69,24 @@ pub(super) struct PolicyUpdate {
 }
 
 /// The RBAC management API, mounted with the other `/api` service routes.
+#[rustfmt::skip]
 pub(super) fn routes() -> Router {
     Router::new()
         .route("/{org_id}/rbac/me", get(me))
         .route("/{org_id}/rbac/destinations", put(destinations::put))
-        .route(
-            "/{org_id}/rbac/destinations/available",
-            post(destinations::available),
-        )
+        .route("/{org_id}/rbac/destinations/available", post(destinations::available))
         .route("/{org_id}/rbac/subjects", get(subjects))
         .route("/{org_id}/rbac/policy", get(get_policy).put(put_policy))
         .route("/{org_id}/rbac/bootstrap", post(bootstrap))
 }
 
-/// The service routes again under [`FORWARD_PREFIX`], on enforcing data nodes only.
-pub(super) fn forwarding_routes() -> Router {
+/// Adds the service routes again under [`FORWARD_PREFIX`], on enforcing data nodes only.
+/// Merging an empty router instead would replace the node's fallback, so it is left untouched.
+pub(super) fn with_forwarding_routes(router: Router) -> Router {
     if !rbac::enabled() {
-        return Router::new();
+        return router;
     }
-    Router::new().nest(
+    router.nest(
         "/internal/rbac/v1/api",
         super::service_routes().layer(middleware::from_fn(require_enabled_forwarding)),
     )

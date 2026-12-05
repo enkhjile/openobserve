@@ -41,8 +41,6 @@ def item(text, start, end):
 EXTERNAL_ROUTERS = {
     "crate::oidc::routes": ("src/api/http/src/oidc.rs", "/auth", 'router.nest("/auth", auth_routes)'),
     "rbac::routes": ("src/api/http/src/handler/http/router/rbac.rs", "/api", "router.merge(rbac::routes())"),
-    # Aliases of the data-node routes already listed here, mounted only on enforcing data nodes.
-    "rbac::forwarding_routes": None,
     "crate::router::http::create_router_routes": None,
     "crate::router::http::create_splunk_collector_proxy_routes": None,
     # The static web UI, which the route gate admits through its own static-asset rule.
