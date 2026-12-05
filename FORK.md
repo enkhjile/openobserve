@@ -16,7 +16,7 @@ Upstream workflows need runners only upstream has, so `upstream-sync.yml` disabl
 | --- | --- | --- |
 | `fork-ci.yml` | Every pull request and push to `main`, for the areas the change touches | Rust fmt, clippy and the workspace tests; web format, lint, unit tests and Cypress specs; on pull requests, gitleaks over the commits upstream does not have |
 | `upstream-sync.yml` | Mondays 03:17 UTC, on demand, and on push to `main` | Merges upstream `main` into the `sync/upstream` pull request (not on push), and disables workflows outside `KEEP` |
-| `fork-release.yml` | Every pushed `v*` tag, and on demand for an existing tag | Builds `deploy/build/Dockerfile` and pushes it to `ghcr.io/<owner>/openobserve` |
+| `fork-release.yml` | Every pushed `v*` tag, and on demand for an existing tag | Builds amd64 (`deploy/build/Dockerfile`) and arm64 (`deploy/build/Dockerfile.aarch64`) images and publishes them as one multi-arch tag in `ghcr.io/<owner>/openobserve` |
 
 ## Patched dependencies
 
@@ -51,4 +51,4 @@ git tag -a v2026.11.23 -m "Release 2026.11.23" origin/main
 git push origin v2026.11.23
 ```
 
-The image is published as `ghcr.io/<owner>/openobserve:<tag>` and `:latest`. Upstream's versions keep advancing on `main`, so the tag is this fork's own version, named `vYYYY.MM.DD` after the release date. A second release on the same day adds a counter: `v2026.11.23.1`, then `v2026.11.23.2`. After the first release, check the package's visibility in its settings. Back up the metadata database before deploying a new image.
+The image is published for amd64 and arm64 as `ghcr.io/<owner>/openobserve:<tag>` and `:latest`; the per-architecture images stay as `<tag>-amd64` and `<tag>-arm64`. Upstream's versions keep advancing on `main`, so the tag is this fork's own version, named `vYYYY.MM.DD` after the release date. A second release on the same day adds a counter: `v2026.11.23.1`, then `v2026.11.23.2`. After the first release, check the package's visibility in its settings. Back up the metadata database before deploying a new image.
