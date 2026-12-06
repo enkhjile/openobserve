@@ -21,10 +21,6 @@ pub struct Migration;
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        // db_init's CREATE TABLE in infra::pipeline already has the column on a new database.
-        if manager.has_column("pipeline", "execution_subject").await? {
-            return Ok(());
-        }
         super::add_text_column(manager, "pipeline", "execution_subject").await
     }
 
@@ -49,6 +45,7 @@ mod tests {
             .await
             .unwrap();
         let manager = SchemaManager::new(&db);
+        Migration.up(&manager).await.unwrap();
         Migration.up(&manager).await.unwrap();
         let row = db
             .query_one(sea_orm::Statement::from_string(

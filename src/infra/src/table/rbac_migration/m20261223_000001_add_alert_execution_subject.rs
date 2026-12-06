@@ -46,6 +46,7 @@ mod tests {
             .unwrap();
         let manager = SchemaManager::new(&db);
         Migration.up(&manager).await.unwrap();
+        Migration.up(&manager).await.unwrap();
         let row = db
             .query_one(sea_orm::Statement::from_string(
                 sea_orm::DbBackend::Sqlite,

@@ -83,6 +83,10 @@ async fn add_text_column(
     table: &str,
     column: &str,
 ) -> Result<(), DbErr> {
+    // SQLite runs a migration without a transaction, so a crash can leave the column unrecorded.
+    if manager.has_column(table, column).await? {
+        return Ok(());
+    }
     manager
         .alter_table(
             Table::alter()
@@ -94,6 +98,9 @@ async fn add_text_column(
 }
 
 async fn drop_column(manager: &SchemaManager<'_>, table: &str, column: &str) -> Result<(), DbErr> {
+    if !manager.has_column(table, column).await? {
+        return Ok(());
+    }
     manager
         .alter_table(
             Table::alter()
