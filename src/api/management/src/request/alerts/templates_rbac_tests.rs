@@ -13,7 +13,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use super::*;
+use axum::http::StatusCode;
+use openobserve_core::http::template_error_response;
 
 #[test]
 fn rbac_template_denial_maps_to_forbidden() {

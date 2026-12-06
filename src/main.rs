@@ -190,6 +190,10 @@ async fn run() -> Result<(), anyhow::Error> {
                 job_init_tx.send(false).ok();
                 panic!("db init failed: {e}");
             }
+            if let Err(e) = infra::table::rbac_migration::migrate().await {
+                job_init_tx.send(false).ok();
+                panic!("rbac db migration failed: {e}");
+            }
             // Logged, not fatal: the plan sync and the next start repair any row it misses.
             #[cfg(feature = "cloud")]
             if let Err(e) = o2_enterprise::enterprise::cloud::reconcile_plan_rows().await {

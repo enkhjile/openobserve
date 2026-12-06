@@ -8,7 +8,7 @@ The branch starts at upstream commit `c828ccec7a43f58e98cc51e0838b745544a15789`.
 | --- | --- |
 | `src/extensions/rbac` | Casbin model, roles and typed permission decisions, with engine tests |
 | `src/infra/src/rbac.rs`, `src/infra/src/rbac/` | Policy storage, stable identities, the request caller, ingestion tokens, delivery approvals, pipeline checks, the gRPC gate and shared helpers |
-| `src/infra/src/table/migration/m2026122*` | The three migrations that add the recorded execution identity to alerts, reports and pipelines |
+| `src/infra/src/table/rbac_migration/` | The fork's own migrator, with its history in `seaql_migrations_rbac`, and the three migrations that add the recorded execution identity to alerts, reports and pipelines. See [Fork migrations](#fork-migrations). |
 | `src/infra/src/pipeline/execution.rs` | Reads pipelines with their recorded identity, records the saving request's caller as it except inside `keeping_subject` (enable and disable), and chooses insert or update from the primary store so a lagging replica cannot pair a new identity with an old definition. A new toggle path must run inside `keeping_subject`. |
 | `src/search/src/rbac.rs`, `src/promql_service/src/rbac.rs` | SQL and PromQL source authorization |
 | `src/core/src/{alerts,pipeline,metrics}/rbac.rs`, `src/db/src/alerts/templates/rbac.rs` | Scheduled alerts, pipelines, metric batches and organization-local templates |
@@ -27,10 +27,11 @@ With RBAC off, every hook below leaves upstream behaviour unchanged. A file whos
 | Upstream file | Why |
 | --- | --- |
 | `Cargo.toml`, `Cargo.lock`, `src/core/Cargo.toml`, `src/infra/Cargo.toml` | Add the RBAC crate and its dependencies, and point the browser-protocol types at the vendored copy. |
-| `src/config/src/config.rs` | The two `ZO_RBAC_*` settings and the schema version for the new migrations. |
+| `src/config/src/config/mod.rs` | The two `ZO_RBAC_*` settings. |
 | `src/config/src/meta/{user,alerts/alert,dashboards/reports}.rs`, `src/ingestion_common/src/lib.rs` | Carry the verified ingestion-token identity and the recorded execution identity. |
 | `src/infra/src/lib.rs`, `src/infra/src/errors/mod.rs`, `src/core/src/http.rs` | Register the RBAC module, and keep authorization denials as HTTP 403 across RPC. |
-| `src/infra/src/table/{alerts,reports,entity,migration}/…`, `src/infra/src/pipeline/{sqlite,postgres}.rs`, `src/core/src/pipeline/db.rs` | Store and read the recorded identity in the same transaction as the object. |
+| `src/infra/src/table/{alerts,reports,entity}/…`, `src/infra/src/pipeline/{sqlite,postgres}.rs`, `src/core/src/pipeline/db.rs` | Store and read the recorded identity in the same transaction as the object. |
+| `src/infra/src/table/mod.rs`, `src/main.rs` | Declare the fork migrator, run it after upstream's migrations, and run it again at startup. |
 | `src/infra/src/table/org_ingestion_tokens.rs`, `src/core/src/ingestion_tokens.rs`, `src/api/management/src/request/organization/ingestion_tokens.rs` | Re-read tokens from the primary store, and keep system and feature tokens out of grants. |
 | `src/api/common/src/auth/validator.rs` | Stop logins, OIDC sessions included, from creating organizations while RBAC is on. |
 | `src/api/http/src/handler/http/router/mod.rs`, `src/api/http/src/router/http/mod.rs`, `openapi_coverage/mod.rs` | One-line hooks into `router/rbac.rs`: authorize after authentication, run the handler as the request caller, and mount the RBAC API and the router-forwarding path. |
@@ -41,13 +42,23 @@ With RBAC off, every hook below leaves upstream behaviour unchanged. A file whos
 | `src/promql_service/src/{lib,service}.rs`, `search/{mod.rs,grpc/mod.rs,grpc/wal.rs}` | Authorize each named metric and carry the identity through PromQL storage reads. |
 | `src/core/src/logs/{ingest,otlp,bulk}.rs`, `src/core/src/traces/mod.rs`, `src/core/src/metrics/{json,mod}.rs`, `src/api/ingest/src/request/{logs,metrics}/ingest.rs` | Authorize every destination and pipeline output before writing, and return 403 on denial. |
 | `src/core/src/pipeline/{mod,batch_execution}.rs`, `src/api/pipelines/src/{request/pipeline,models/pipelines}.rs` | Save pipelines with the editor's identity, keep it when a pipeline is enabled or disabled, run only scoped pipelines, filter listings, and hide error samples from unreadable streams. |
-| `src/core/src/alerts/{mod,alert,templates,derived_streams}.rs`, `src/db/src/alerts/{alert,templates}.rs`, `src/api/management/src/{request/alerts/{mod,templates}.rs,models/alerts/requests.rs}` | Run scheduled SQL alerts as their recorded identity, check delivery approvals before sending, keep templates organization-local, and filter alert listings. |
-| `src/core/src/dashboards/reports.rs`, `src/db/src/dashboards/reports.rs`, `src/api/management/src/request/dashboards/{mod,reports}.rs`, `src/report_server/src/router.rs`, `src/web/{build.rs,src/lib.rs,src/ui.rs}` | Render scoped reports in a sandboxed browser, refuse the standalone report server, filter dashboard and report listings, and serve the report worker without network access. |
+| `src/core/src/alerts/{mod,alert,templates,derived_streams}.rs`, `src/db/src/alerts/{alert,templates}.rs`, `src/api/management/src/request/alerts/mod.rs` | Run scheduled SQL alerts as their recorded identity, check delivery approvals before sending, keep templates organization-local, and filter alert listings. |
+| `src/core/src/dashboards/reports.rs`, `src/db/src/dashboards/reports.rs`, `src/api/management/src/request/dashboards/{mod,reports}.rs`, `src/report_server/src/router.rs`, `src/web/{build.rs,src/lib.rs}` | Render scoped reports in a sandboxed browser, refuse the standalone report server, and filter dashboard and report listings. The web crate only locates the report worker; the sandbox serves it without network access. |
 | `src/api/management/src/request/{stream,service_accounts}/mod.rs`, `src/core/src/{users,organization}.rs` | Filter stream listings, and block cross-identity password resets and service-account takeover. |
 | `src/api/management/src/request/folders.rs`, the `move` handlers in `request/{dashboards/mod,dashboards/reports,alerts/mod}.rs` | Show only folders that hold a readable object, and check Write on every moved object and the destination. |
 | `src/infra/src/db/nats.rs`, `src/infra/src/file_list/mod.rs`, `src/db/src/system_settings.rs` | Mechanical: string concatenations that a Casbin dependency made ambiguous. |
 | `web/src/views/{User,AddAlertView,Dashboards/Dashboards,Dashboards/ViewDashboard}.vue`, `web/src/components/alerts/AddAlert.vue`, `web/src/composables/useAlertForm.ts`, `web/src/services/http.ts`, `web/src/locales/languages/en-US.json` | IAM page, permission-aware controls, approved alert destinations and the access-denied message. |
 | `web/src/views/Dashboards/viewDashboard{,.timeRange}.spec.ts`, `src/infra/src/table/reports/queries.rs` (tests) | Run the dashboard specs as an RBAC-off server, and expect the recorded-identity column in report queries. |
+
+## Fork migrations
+
+The fork's schema changes never go into upstream's migrator or `DB_SCHEMA_VERSION`, so an upstream sync cannot collide with them. `src/infra/src/table/rbac_migration/` has its own sea-orm migrator, whose history is the `seaql_migrations_rbac` table.
+
+- Every call to `infra::table::migrate()` runs it right after upstream's migrations, under the same `/database/migration` lock.
+- Server startup runs it once more after `init_db`, because `init_db` skips all migrations when the stored schema version matches, so a fork-only release would never apply a new fork migration. Every node runs it; the lock serialises them and a second run finds nothing pending.
+- The `openobserve init-db` / `upgrade-db` commands run only `init_db`, so they do not apply a fork-only migration; the next server start does.
+- If a table the fork migrations alter does not exist yet, the migrator logs a warning and records nothing, so the next run applies them.
+- A new fork migration goes into that module's `migrations()` list, and its table into `ALTERED_TABLES`.
 
 ## Updating from upstream
 

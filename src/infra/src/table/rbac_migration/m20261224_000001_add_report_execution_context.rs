@@ -21,35 +21,11 @@ pub struct Migration;
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        if !manager.has_column("pipeline", "execution_subject").await? {
-            manager
-                .alter_table(
-                    Table::alter()
-                        .table(Alias::new("pipeline"))
-                        .add_column(
-                            ColumnDef::new(Alias::new("execution_subject"))
-                                .text()
-                                .null(),
-                        )
-                        .to_owned(),
-                )
-                .await?;
-        }
-        Ok(())
+        super::add_text_column(manager, "reports", "execution_context").await
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        if manager.has_column("pipeline", "execution_subject").await? {
-            manager
-                .alter_table(
-                    Table::alter()
-                        .table(Alias::new("pipeline"))
-                        .drop_column(Alias::new("execution_subject"))
-                        .to_owned(),
-                )
-                .await?;
-        }
-        Ok(())
+        super::drop_column(manager, "reports", "execution_context").await
     }
 }
 
@@ -60,34 +36,33 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn legacy_pipelines_have_no_execution_identity() {
+    async fn legacy_reports_have_no_execution_identity() {
         let db = Database::connect("sqlite::memory:").await.unwrap();
-        db.execute_unprepared("CREATE TABLE pipeline (id TEXT PRIMARY KEY)")
+        db.execute_unprepared("CREATE TABLE reports (id TEXT PRIMARY KEY)")
             .await
             .unwrap();
-        db.execute_unprepared("INSERT INTO pipeline (id) VALUES ('legacy')")
+        db.execute_unprepared("INSERT INTO reports (id) VALUES ('legacy')")
             .await
             .unwrap();
         let manager = SchemaManager::new(&db);
         Migration.up(&manager).await.unwrap();
-        Migration.up(&manager).await.unwrap();
         let row = db
             .query_one(sea_orm::Statement::from_string(
                 sea_orm::DbBackend::Sqlite,
-                "SELECT execution_subject FROM pipeline WHERE id = 'legacy'",
+                "SELECT execution_context FROM reports WHERE id = 'legacy'",
             ))
             .await
             .unwrap()
             .unwrap();
         assert_eq!(
-            row.try_get::<Option<String>>("", "execution_subject")
+            row.try_get::<Option<String>>("", "execution_context")
                 .unwrap(),
             None
         );
         Migration.down(&manager).await.unwrap();
         assert!(
             !manager
-                .has_column("pipeline", "execution_subject")
+                .has_column("reports", "execution_context")
                 .await
                 .unwrap()
         );

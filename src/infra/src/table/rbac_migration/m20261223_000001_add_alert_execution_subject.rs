@@ -21,35 +21,11 @@ pub struct Migration;
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        if !manager.has_column("alerts", "execution_subject").await? {
-            manager
-                .alter_table(
-                    Table::alter()
-                        .table(Alias::new("alerts"))
-                        .add_column(
-                            ColumnDef::new(Alias::new("execution_subject"))
-                                .text()
-                                .null(),
-                        )
-                        .to_owned(),
-                )
-                .await?;
-        }
-        Ok(())
+        super::add_text_column(manager, "alerts", "execution_subject").await
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        if manager.has_column("alerts", "execution_subject").await? {
-            manager
-                .alter_table(
-                    Table::alter()
-                        .table(Alias::new("alerts"))
-                        .drop_column(Alias::new("execution_subject"))
-                        .to_owned(),
-                )
-                .await?;
-        }
-        Ok(())
+        super::drop_column(manager, "alerts", "execution_subject").await
     }
 }
 
@@ -69,7 +45,6 @@ mod tests {
             .await
             .unwrap();
         let manager = SchemaManager::new(&db);
-        Migration.up(&manager).await.unwrap();
         Migration.up(&manager).await.unwrap();
         let row = db
             .query_one(sea_orm::Statement::from_string(

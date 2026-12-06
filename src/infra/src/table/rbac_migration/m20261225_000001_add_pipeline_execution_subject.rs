@@ -21,35 +21,15 @@ pub struct Migration;
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        if !manager.has_column("reports", "execution_context").await? {
-            manager
-                .alter_table(
-                    Table::alter()
-                        .table(Alias::new("reports"))
-                        .add_column(
-                            ColumnDef::new(Alias::new("execution_context"))
-                                .text()
-                                .null(),
-                        )
-                        .to_owned(),
-                )
-                .await?;
+        // db_init's CREATE TABLE in infra::pipeline already has the column on a new database.
+        if manager.has_column("pipeline", "execution_subject").await? {
+            return Ok(());
         }
-        Ok(())
+        super::add_text_column(manager, "pipeline", "execution_subject").await
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        if manager.has_column("reports", "execution_context").await? {
-            manager
-                .alter_table(
-                    Table::alter()
-                        .table(Alias::new("reports"))
-                        .drop_column(Alias::new("execution_context"))
-                        .to_owned(),
-                )
-                .await?;
-        }
-        Ok(())
+        super::drop_column(manager, "pipeline", "execution_subject").await
     }
 }
 
@@ -60,36 +40,46 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn legacy_reports_have_no_execution_identity() {
+    async fn legacy_pipelines_have_no_execution_identity() {
         let db = Database::connect("sqlite::memory:").await.unwrap();
-        db.execute_unprepared("CREATE TABLE reports (id TEXT PRIMARY KEY)")
+        db.execute_unprepared("CREATE TABLE pipeline (id TEXT PRIMARY KEY)")
             .await
             .unwrap();
-        db.execute_unprepared("INSERT INTO reports (id) VALUES ('legacy')")
+        db.execute_unprepared("INSERT INTO pipeline (id) VALUES ('legacy')")
             .await
             .unwrap();
         let manager = SchemaManager::new(&db);
         Migration.up(&manager).await.unwrap();
-        Migration.up(&manager).await.unwrap();
         let row = db
             .query_one(sea_orm::Statement::from_string(
                 sea_orm::DbBackend::Sqlite,
-                "SELECT execution_context FROM reports WHERE id = 'legacy'",
+                "SELECT execution_subject FROM pipeline WHERE id = 'legacy'",
             ))
             .await
             .unwrap()
             .unwrap();
         assert_eq!(
-            row.try_get::<Option<String>>("", "execution_context")
+            row.try_get::<Option<String>>("", "execution_subject")
                 .unwrap(),
             None
         );
         Migration.down(&manager).await.unwrap();
         assert!(
             !manager
-                .has_column("reports", "execution_context")
+                .has_column("pipeline", "execution_subject")
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn new_pipeline_tables_already_have_the_column() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.execute_unprepared(
+            "CREATE TABLE pipeline (id TEXT PRIMARY KEY, execution_subject TEXT)",
+        )
+        .await
+        .unwrap();
+        Migration.up(&SchemaManager::new(&db)).await.unwrap();
     }
 }

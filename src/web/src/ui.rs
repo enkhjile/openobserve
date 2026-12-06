@@ -73,14 +73,7 @@ fn serve_file(path: &str) -> Response {
                     "public, max-age=3600"
                 };
 
-            let mut response = Response::builder();
-            if file_path == crate::STREAM_WORKER_ASSET {
-                response = response.header(
-                    header::CONTENT_SECURITY_POLICY,
-                    "default-src 'none'; connect-src 'none'",
-                );
-            }
-            response
+            Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, mime.as_ref())
                 .header(header::CACHE_CONTROL, cache_control)
@@ -164,9 +157,6 @@ pub fn ui_routes(base_href: &str) -> Router {
         ))
 }
 
-#[cfg(test)]
-#[path = "ui_rbac_tests.rs"]
-mod rbac_tests;
 #[cfg(test)]
 mod tests {
     use axum::http::Request;

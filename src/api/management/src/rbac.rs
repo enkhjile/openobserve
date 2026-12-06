@@ -236,5 +236,11 @@ fn denied_folder() -> FolderError {
 }
 
 #[cfg(test)]
+#[path = "models/alerts/requests_rbac_tests.rs"]
+mod alert_requests_tests;
+#[cfg(test)]
 #[path = "request/folders_rbac_tests.rs"]
 mod folders_tests;
+#[cfg(test)]
+#[path = "request/alerts/templates_rbac_tests.rs"]
+mod templates_tests;
