@@ -13,7 +13,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use super::*;
+use config::meta::alerts::alert as meta_alerts;
+
+use crate::models::alerts::requests::{CreateAlertRequestBody, UpdateAlertRequestBody};
 
 #[test]
 fn client_execution_subject_is_not_an_alert_authority() {

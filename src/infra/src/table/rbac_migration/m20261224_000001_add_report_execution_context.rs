@@ -13,21 +13,18 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use super::*;
+use sea_orm_migration::prelude::*;
 
-#[test]
-fn embedded_stream_worker_cannot_access_the_network() {
-    if let Some(worker) = crate::stream_worker_asset() {
-        let response = serve_file(&worker);
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.headers()[header::CONTENT_SECURITY_POLICY],
-            "default-src 'none'; connect-src 'none'"
-        );
+#[derive(DeriveMigrationName)]
+pub struct Migration;
+
+#[async_trait::async_trait]
+impl MigrationTrait for Migration {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        super::add_text_column(manager, "reports", "execution_context").await
     }
-    assert!(
-        !serve_file("index.html")
-            .headers()
-            .contains_key(header::CONTENT_SECURITY_POLICY)
-    );
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        super::drop_column(manager, "reports", "execution_context").await
+    }
 }

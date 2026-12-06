@@ -37,6 +37,9 @@ use super::{
     scoped::{self, Scope},
 };
 
+// The worker only parses responses it is handed, so it needs no network access.
+const WORKER_POLICY: &str = "default-src 'none'; connect-src 'none'";
+
 #[derive(Clone, Copy, PartialEq)]
 enum RequestKind {
     Document,
@@ -361,10 +364,8 @@ async fn handle(
             (200..300).contains(&status),
             "Non-success response in scoped report: HTTP {status}"
         );
-        if matches!(
-            kind,
-            RequestKind::Document | RequestKind::Query | RequestKind::Dashboard
-        ) {
+        let policy = response_policy(kind, &request_url, origin, worker_url);
+        if policy.is_some() || matches!(kind, RequestKind::Query | RequestKind::Dashboard) {
             let response = page
                 .execute(GetResponseBodyParams::new(event.request_id.clone()))
                 .await?;
@@ -389,19 +390,7 @@ async fn handle(
                 pending.fetch_sub(1, Ordering::SeqCst);
                 completed.fetch_add(1, Ordering::SeqCst);
             }
-            let mut headers = event.response_headers.clone().unwrap_or_default();
-            headers.retain(|h| {
-                !matches!(
-                    h.name.to_ascii_lowercase().as_str(),
-                    "content-length" | "content-encoding" | "content-security-policy"
-                )
-            });
-            if kind == RequestKind::Document {
-                headers.push(HeaderEntry::new(
-                    "Content-Security-Policy",
-                    document_policy(origin, worker_url),
-                ));
-            }
+            let headers = fulfilled_headers(event.response_headers.clone(), policy);
             page.execute(
                 FulfillRequestParams::builder()
                     .request_id(event.request_id.clone())
@@ -555,6 +544,35 @@ fn document_policy(origin: &url::Url, worker_url: &str) -> String {
     )
 }
 
+fn response_policy(
+    kind: RequestKind,
+    url: &url::Url,
+    origin: &url::Url,
+    worker_url: &str,
+) -> Option<String> {
+    if kind == RequestKind::Document {
+        return Some(document_policy(origin, worker_url));
+    }
+    (url.as_str() == worker_url).then(|| WORKER_POLICY.to_owned())
+}
+
+fn fulfilled_headers(
+    original: Option<Vec<HeaderEntry>>,
+    policy: Option<String>,
+) -> Vec<HeaderEntry> {
+    let mut headers = original.unwrap_or_default();
+    headers.retain(|h| {
+        !matches!(
+            h.name.to_ascii_lowercase().as_str(),
+            "content-length" | "content-encoding" | "content-security-policy"
+        )
+    });
+    if let Some(policy) = policy {
+        headers.push(HeaderEntry::new("Content-Security-Policy", policy));
+    }
+    headers
+}
+
 fn validate_query_response(data: &[u8]) -> Result<()> {
     if let Ok(value) = serde_json::from_slice::<serde_json::Value>(data) {
         ensure!(
@@ -701,6 +719,33 @@ mod tests {
         );
         assert!(!policy.contains("blob:"));
         assert!(policy.contains("frame-src 'none'"));
+    }
+
+    #[test]
+    fn rbac_report_worker_response_cannot_access_the_network() {
+        let origin = url::Url::parse("https://example.test").unwrap();
+        let worker = "https://example.test/web/assets/streamWorker-buildhash.js";
+        let scope = scope();
+        let served = Some(vec![
+            HeaderEntry::new("Content-Type", "text/javascript"),
+            HeaderEntry::new("content-security-policy", "default-src *"),
+        ]);
+        let csp = |url: &str| {
+            let kind = classify(url, "GET", &origin, "", &scope).unwrap();
+            let policy = response_policy(kind, &url::Url::parse(url).unwrap(), &origin, worker);
+            fulfilled_headers(served.clone(), policy)
+                .into_iter()
+                .filter(|h| h.name.eq_ignore_ascii_case("content-security-policy"))
+                .map(|h| h.value)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(csp(worker), [WORKER_POLICY]);
+        for asset in [
+            "https://example.test/web/assets/index-buildhash.js",
+            "https://example.test/web/favicon.ico",
+        ] {
+            assert!(csp(asset).is_empty(), "{asset}");
+        }
     }
 
     #[test]

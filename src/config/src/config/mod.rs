@@ -185,8 +185,7 @@ pub type RwBTreeMap<K, V> = tokio::sync::RwLock<BTreeMap<K, V>>;
 // 176: add ai_memory_revisions.flags, why a pending edit needs a closer look.
 // 177: add ai_memory.settings_at/settings_region and ai_memory_tombstones for replication.
 // 178: add llm_annotation_queue_items.source_stream.
-// 179-181: fork RBAC: add the run-as identity to alerts, reports and pipelines.
-pub const DB_SCHEMA_VERSION: u64 = 181;
+pub const DB_SCHEMA_VERSION: u64 = 178;
 pub const DB_SCHEMA_KEY: &str = "/db_schema_version/";
 
 // global version variables
