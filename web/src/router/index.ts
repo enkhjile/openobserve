@@ -20,6 +20,7 @@ import { openobserveRum } from "@openobserve/browser-rum";
 import config from "@/aws-exports";
 import { buildDocumentTitle } from "@/utils/orgSwitcherList";
 import { noteLanding } from "@/composables/useOrgSwitcherPrefs";
+import { withOidcRoutes } from "@/utils/oidcRoutes";
 
 import userCloudRoutes from "@/enterprise/composables/router";
 import userRoutes from "@/composables/shared/router";
@@ -38,6 +39,7 @@ export default function (store: any) {
   // parentRoutes = parentRoutes.concat(envRoutes.parentRoutes);
   // homeChildRoutes = homeChildRoutes.concat(envRoutes.homeChildRoutes);
   parentRoutes = mergeRoutes(parentRoutes, envRoutes.parentRoutes);
+  parentRoutes = withOidcRoutes(parentRoutes);
   homeChildRoutes = mergeRoutes(homeChildRoutes, envRoutes.homeChildRoutes);
 
   // Merge enterprise pipeline children (eval templates, etc.) as direct children of pipeline

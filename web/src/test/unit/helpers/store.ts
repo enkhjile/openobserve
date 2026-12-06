@@ -104,6 +104,7 @@ const store = createStore({
       // The server's configurable step cap; specs covering an override set it themselves.
       synthetics_browser_max_steps: 50,
       sql_mode: false,
+      oidc_enabled: false,
       sql_reserved_keywords: [
         "all",
         "current_catalog",
