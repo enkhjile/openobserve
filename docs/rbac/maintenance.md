@@ -58,7 +58,7 @@ The fork's schema changes never go into upstream's migrator or `DB_SCHEMA_VERSIO
 - Server startup runs it once more after `init_db`, because `init_db` skips all migrations when the stored schema version matches, so a fork-only release would never apply a new fork migration. Every node runs it; the lock serialises them and a second run finds nothing pending.
 - The `openobserve init-db` / `upgrade-db` commands run only `init_db`, so they do not apply a fork-only migration; the next server start does.
 - If a table the fork migrations alter does not exist yet, the migrator logs a warning and records nothing, so the next run applies them.
-- A new fork migration goes into that module's `migrations()` list, and its table into `ALTERED_TABLES`.
+- A new fork migration goes into that module's `migrations()` list, and its table and column into `FORK_COLUMNS`.
 
 ## Updating from upstream
 

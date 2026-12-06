@@ -192,9 +192,10 @@ async fn migrate_on(client: &DatabaseConnection) -> Result<(), anyhow::Error> {
     let _turn = MIGRATION_LOCK.lock().await;
     let locker = dist_lock::lock("/database/migration", 0).await?;
     // read the history under the same lock the migrations write it under
-    let migrated = rbac_migration::after_upstream(client, run_migrations(client)).await;
+    run_migrations(client).await?;
+    rbac_migration::run(client).await?;
     dist_lock::unlock(&locker).await?;
-    migrated
+    Ok(())
 }
 
 async fn run_migrations(client: &DatabaseConnection) -> Result<(), anyhow::Error> {

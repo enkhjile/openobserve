@@ -544,7 +544,6 @@ fn document_policy(origin: &url::Url, worker_url: &str) -> String {
     )
 }
 
-/// The CSP a fulfilled response carries: the document's own, the worker's, or none.
 fn response_policy(
     kind: RequestKind,
     url: &url::Url,
