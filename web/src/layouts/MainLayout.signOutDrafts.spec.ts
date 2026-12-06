@@ -37,10 +37,7 @@ vi.mock("@/composables/assistant", () => ({
   assistantLifecycle: { onSignOut: async () => "proceed" },
 }));
 vi.mock("@/services/config", () => ({
-  default: {
-    get_config: vi.fn(async () => ({ data: { oidc_enabled: false } })),
-    get_config_full: vi.fn(() => new Promise(() => {})),
-  },
+  default: { get_config_full: vi.fn(() => new Promise(() => {})) },
 }));
 
 vi.mock("@/utils/zincutils", async (importOriginal) => ({

@@ -3,7 +3,6 @@ import { queryClient } from "@/composables/query/queryClient";
 import { toast } from "@/lib/feedback/Toast/useToast";
 import { configQuery } from "@/services/config.queries";
 import oidc, { authClient } from "@/services/oidc";
-import userService from "@/services/users";
 import { gt } from "@/types/i18n";
 import { invalidateLoginData } from "@/utils/zincutils";
 
@@ -22,7 +21,7 @@ export const revokeServerSession = async (
     (await queryClient.fetchQuery(configQuery())).oidc_enabled;
   // The caller reports a failed revocation, so the global 401 handler must not reload first.
   if (enabled) await oidc.logout();
-  else if (confirmNative) await userService.logout(authClient());
+  else if (confirmNative) await authClient().get("/config/logout");
   else invalidateLoginData();
 };
 

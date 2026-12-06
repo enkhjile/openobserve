@@ -14,7 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import { afterEach, describe, it, expect, vi, beforeEach } from "vitest";
-import { createMemoryHistory, createRouter } from "vue-router";
+import { createMemoryHistory, createRouter, type RouteRecordRaw } from "vue-router";
 import useRoutes from "./router";
 import { threadHost } from "@/composables/assistant/fullThreadRoute";
 import Login from "@/views/Login.vue";
@@ -313,12 +313,31 @@ describe("useRoutes (router.ts)", () => {
   // 3. parentRoutes — /logout
   // =========================================================================
   describe("parentRoutes — /logout", () => {
-    it("renders the public confirmation page independently of the saved profile", () => {
+    it("should include /logout route", () => {
       const { parentRoutes } = useRoutes();
-      const logout = parentRoutes.find((route) => route.path === "/logout");
-      expect(logout?.meta?.public).toBe(true);
-      expect(logout?.component).toBeDefined();
-      expect(logout?.beforeEnter).toBeUndefined();
+      const logoutRoute = parentRoutes.find((r: any) => r.path === "/logout");
+      expect(logoutRoute).toBeDefined();
+    });
+
+    it("should have beforeEnter guard for /logout", () => {
+      const { parentRoutes } = useRoutes();
+      const logoutRoute = parentRoutes.find((r: any) => r.path === "/logout");
+      expect(typeof logoutRoute.beforeEnter).toBe("function");
+    });
+
+    it("should redirect window.location.href to /login in /logout beforeEnter", () => {
+      const { parentRoutes } = useRoutes();
+      const logoutRoute = parentRoutes.find((r: any) => r.path === "/logout");
+
+      const mockLocation = { href: "" };
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        writable: true,
+        value: mockLocation,
+      });
+
+      logoutRoute.beforeEnter({}, {}, vi.fn());
+      expect(mockLocation.href).toBe("/login");
     });
   });
 
@@ -2549,7 +2568,6 @@ describe("useRoutes (router.ts)", () => {
         "/login",
         "/signup",
         "/logout",
-        "/oidc/cb",
         "/cb",
         "/ai/public/:token",
         "/close-tab",

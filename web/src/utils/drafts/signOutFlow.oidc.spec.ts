@@ -6,12 +6,10 @@ import { resumeDraftSession } from "@/utils/drafts/draftSession";
 import { readEditorDraft, writeEditorDraft } from "@/utils/drafts/editorDraftStore";
 import { getDecodedUserInfo, invalidateLoginData } from "@/utils/zincutils";
 import oidc from "@/services/oidc";
-import userService from "@/services/users";
 import { endSignedInSession, signOutThroughLeaveGuards } from "./signOutFlow";
 
 const authClient = vi.hoisted(() => ({ get: vi.fn() }));
 vi.mock("@/services/oidc", () => ({ default: { logout: vi.fn() }, authClient: () => authClient }));
-vi.mock("@/services/users", () => ({ default: { logout: vi.fn() } }));
 vi.mock("@/utils/sessionServices", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/utils/sessionServices")>()),
   stopSessionServices: vi.fn(),
@@ -118,10 +116,10 @@ describe("sign-out that revokes the server session first", () => {
   );
 
   it("confirms a native logout without the global session handler and keeps drafts", async () => {
-    vi.mocked(userService.logout).mockResolvedValue({} as any);
+    authClient.get.mockResolvedValue({});
     const store = makeStore();
     await endSignedInSession(store, { keepDrafts: true, awaitNativeLogout: true });
-    expect(userService.logout).toHaveBeenCalledWith(authClient);
+    expect(authClient.get).toHaveBeenCalledExactlyOnceWith("/config/logout");
     expect(invalidateLoginData).not.toHaveBeenCalled();
     expect(store.dispatch).toHaveBeenCalledWith("logout");
   });
@@ -129,7 +127,7 @@ describe("sign-out that revokes the server session first", () => {
   it.each([401, 503])(
     "keeps the native session for a retry when confirmed logout gets %i",
     async (status) => {
-      vi.mocked(userService.logout).mockRejectedValue({ response: { status } });
+      authClient.get.mockRejectedValue({ response: { status } });
       localStorage.setItem("userInfo", btoa(JSON.stringify({ email })));
       const store = makeStore();
       await expect(

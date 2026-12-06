@@ -525,7 +525,8 @@ pub async fn zo_config_bootstrap() -> impl IntoResponse {
     let block_features = block_feature_for_report_failure().await;
 
     let sso_enabled = enterprise_value!(false, dex_cfg.dex_enabled, block_features);
-    let native_login_enabled = enterprise_value!(true, dex_cfg.native_login_enabled);
+    let native_login_enabled =
+        enterprise_value!(true, dex_cfg.native_login_enabled) && cfg.oidc.allows_native_login();
     let custom_logo_text = enterprise_value!(
         "".to_string(),
         get_logo_text()
@@ -548,7 +549,7 @@ pub async fn zo_config_bootstrap() -> impl IntoResponse {
         commit_hash: config::build_fingerprint(),
         telemetry_enabled: cfg.common.telemetry_enabled,
         sso_enabled,
-        native_login_enabled: native_login_enabled && cfg.oidc.allows_native_login(),
+        native_login_enabled,
         oidc_enabled: cfg.oidc.enabled,
         custom_logo_text,
         custom_logo_img,
@@ -606,7 +607,8 @@ pub async fn zo_config(
     let block_features = block_feature_for_report_failure().await;
 
     let sso_enabled = enterprise_value!(false, dex_cfg.dex_enabled, block_features);
-    let native_login_enabled = enterprise_value!(true, dex_cfg.native_login_enabled);
+    let native_login_enabled =
+        enterprise_value!(true, dex_cfg.native_login_enabled) && cfg.oidc.allows_native_login();
     let service_account_enabled = cfg.auth.service_account_enabled;
     let rbac_enabled = enterprise_value!(false, openfga_cfg.enabled);
     let super_cluster_enabled = enterprise_value!(false, o2cfg.super_cluster.enabled);
@@ -806,7 +808,7 @@ pub async fn zo_config(
         restricted_routes_on_empty_data: cfg.common.restricted_routes_on_empty_data,
         sample_data_onboarding_enabled: cfg.common.sample_data_onboarding_enabled,
         sso_enabled,
-        native_login_enabled: native_login_enabled && cfg.oidc.allows_native_login(),
+        native_login_enabled,
         oidc_enabled: cfg.oidc.enabled,
         service_account_enabled,
         rbac_enabled,
