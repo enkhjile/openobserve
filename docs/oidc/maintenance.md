@@ -12,7 +12,7 @@ The branch starts at upstream commit `c828ccec7a43f58e98cc51e0838b745544a15789`.
 | `src/api/http/src/oidc.rs` | Browser endpoints |
 | `src/api/common/src/auth/validator/oidc.rs` | Request validation; a child module, so it uses the validator's private helpers |
 | `web/src/services/oidc.ts`, `web/src/utils/serverSignOut.ts` | Vue client, and the session revocation on sign-out, including native logout without the global 401 handler |
-| `web/src/utils/oidcRoutes.ts` | Replaces upstream's `/logout` record with the confirmation page and adds `/oidc/cb`, or appends both if upstream drops `/logout`; its spec fails if upstream moves `/logout` |
+| `web/src/utils/oidcRoutes.ts` | Drops upstream's `/logout` record and adds the confirmation page and `/oidc/cb`; its spec resolves both through the app router |
 | `web/src/views/OidcCallback.vue`, `web/src/views/ConfirmSignOut.vue` | Callback page and direct-logout confirmation |
 | `web/src/**/*.oidc.spec.ts`, `web/src/utils/oidcRoutes.spec.ts`, `web/cypress/e2e/oidc.cy.js` | Vue unit tests for upstream components, and the browser spec |
 | `src/core/tests/oidc_lifecycle.rs`, `src/api/common/tests/oidc_presigned_login.rs`, `tests/oidc/browser_flow.py` | Lifecycle and presigned-login policy tests on SQLite, and a mock-provider flow against the compiled server |

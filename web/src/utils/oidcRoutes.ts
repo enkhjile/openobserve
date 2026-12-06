@@ -4,7 +4,7 @@ import type { RouteRecordRaw } from "vue-router";
 const LOGOUT_PATH = "/logout";
 const CALLBACK_PATH = "/oidc/cb";
 
-/** Puts the confirmation page and the OIDC callback where upstream's /logout was, or at the end. */
+/** Replaces upstream's /logout with the confirmation page and adds the OIDC callback. */
 export const withOidcRoutes = (parentRoutes: RouteRecordRaw[]): RouteRecordRaw[] => {
   const oidcRoutes: RouteRecordRaw[] = [
     {
@@ -20,15 +20,9 @@ export const withOidcRoutes = (parentRoutes: RouteRecordRaw[]): RouteRecordRaw[]
       component: () => import("@/views/OidcCallback.vue"),
     },
   ];
-  const routes: RouteRecordRaw[] = [];
-  let placed = false;
-  for (const route of parentRoutes) {
-    if (route.path === LOGOUT_PATH && !placed) {
-      routes.push(...oidcRoutes);
-      placed = true;
-    }
+  return [
     // Upstream's guard signs out unconfirmed and navigates before revocation ends, so it must not survive.
-    if (route.path !== LOGOUT_PATH && route.path !== CALLBACK_PATH) routes.push(route);
-  }
-  return placed ? routes : [...routes, ...oidcRoutes];
+    ...parentRoutes.filter((route) => route.path !== LOGOUT_PATH && route.path !== CALLBACK_PATH),
+    ...oidcRoutes,
+  ];
 };
