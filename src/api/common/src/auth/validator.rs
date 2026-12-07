@@ -297,6 +297,9 @@ pub async fn validate_native_session(
     if user.role.is_service_account() || user.is_external || native_login_refused(user_id, &user) {
         return Ok(TokenValidationResponse::default());
     }
+    if !oidc::password_login_allowed(&user.email, user.role == UserRole::Root) {
+        return Ok(TokenValidationResponse::default());
+    }
     user_route_response(user, user_id, path)
 }
 

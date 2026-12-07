@@ -155,7 +155,7 @@ const switchAccount = async (): Promise<void> => {
   busy.value = "switch";
   const here = window.location.href;
   await userService.logout().catch(() => undefined);
-  endSignedInSession(store, { keepDrafts: true });
+  await endSignedInSession(store, { keepDrafts: true });
   window.sessionStorage.setItem("redirectURI", here);
   window.location.assign(`${getPath()}login`);
 };
