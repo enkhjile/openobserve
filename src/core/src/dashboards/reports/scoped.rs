@@ -16,6 +16,7 @@
 use std::{borrow::Cow, future::Future};
 
 use anyhow::{Context, Result, ensure};
+use axum::response::Response;
 use config::meta::{
     dashboards::{
         Dashboard,
@@ -28,6 +29,7 @@ use infra::rbac::{Action, Resource, ResourceKind, Role};
 use sea_orm::DatabaseConnection;
 
 use super::SendReportError;
+use crate::common::meta::http::HttpResponse as MetaHttpResponse;
 
 /// What a scoped report was authorized to render and deliver.
 #[derive(Clone)]
@@ -106,6 +108,16 @@ pub async fn bind(report: &mut Report, email: &str, folder: &str) -> Result<()> 
     });
     snapshot(report).await?;
     Ok(())
+}
+
+/// A send refused by RBAC is the caller's 403, not a server failure.
+pub fn send_error(error: &SendReportError) -> Response {
+    match error {
+        SendReportError::AuthorizationDenied => {
+            MetaHttpResponse::forbidden("Access denied by organization RBAC policy")
+        }
+        error => MetaHttpResponse::internal_error(error),
+    }
 }
 
 /// Scoped reads use the primary, so an authorization never trusts a lagging replica.

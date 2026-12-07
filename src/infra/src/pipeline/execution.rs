@@ -44,14 +44,10 @@ pub async fn by_id(org: &str, id: &str) -> Result<Option<PipelineExecution>> {
     )
 }
 
-/// Chooses insert or update from the primary store, so a lagging replica cannot pair a new
-/// subject with an old definition.
-pub async fn put(pipeline: &Pipeline) -> Result<()> {
-    if by_id(&pipeline.org, &pipeline.id).await?.is_some() {
-        super::CLIENT.update(pipeline).await
-    } else {
-        super::CLIENT.put(pipeline).await
-    }
+/// Whether the primary store holds the pipeline, so a lagging replica cannot make
+/// [`super::put`] pair a new subject with an old definition.
+pub async fn stored(pipeline: &Pipeline) -> Result<bool> {
+    Ok(by_id(&pipeline.org, &pipeline.id).await?.is_some())
 }
 
 /// The identity a pipeline written now runs as: the saving request's caller, else none.

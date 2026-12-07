@@ -207,7 +207,7 @@ struct CachedRef {
 ///
 /// Pipeline validation should be handled by the caller.
 pub async fn set(pipeline: &Pipeline) -> Result<(), PipelineError> {
-    infra_pipeline::execution::put(pipeline).await?;
+    infra_pipeline::put(pipeline).await?;
     // Before the event: its re-read of the primary must land last, in case a delete raced.
     PIPELINE_REFS.upsert(PipelineRef::from(pipeline));
     update_cache(PipelineTableEvent::Add(pipeline)).await;
@@ -227,7 +227,7 @@ pub async fn update(
         update_cache(PipelineTableEvent::Remove(&pipeline.id)).await;
     }
 
-    infra_pipeline::execution::put(pipeline).await?;
+    infra_pipeline::put(pipeline).await?;
     PIPELINE_REFS.upsert(PipelineRef::from(pipeline));
     update_cache(PipelineTableEvent::Add(pipeline)).await;
 

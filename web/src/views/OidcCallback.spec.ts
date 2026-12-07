@@ -116,7 +116,10 @@ describe("OidcCallback", () => {
     const replace = vi.spyOn(router, "replace");
     await mountView();
     expect(store.dispatch).not.toHaveBeenCalledWith("login", expect.anything());
-    expect(replace).toHaveBeenCalledWith({ path: "/login", query: { oidc_error: "1" } });
+    expect(replace).toHaveBeenCalledWith({
+      path: "/login",
+      query: { sso_error: "sign_in_failed" },
+    });
   });
 
   it("revokes the session before leaving when the organizations are refused", async () => {

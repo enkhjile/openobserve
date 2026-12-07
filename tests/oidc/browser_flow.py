@@ -188,7 +188,7 @@ def finish_flow(browser, callback, success):
     response = browser.get(callback, allow_redirects=False, timeout=20)
     assert response.is_redirect
     assert response.headers["Location"].endswith(
-        "/web/oidc/cb" if success else "/web/login?oidc_error=1"
+        "/web/oidc/cb" if success else "/web/login?sso_error=sign_in_failed"
     )
 
 
@@ -332,7 +332,7 @@ def test_flow(binary, directory, issuer):
                 browser.get(base + "/auth/oidc/session", timeout=5).status_code == 200
             )
             replay = browser.get(callback, allow_redirects=False, timeout=5)
-            assert replay.headers["Location"].endswith("oidc_error=1")
+            assert replay.headers["Location"].endswith("sso_error=sign_in_failed")
             old = browser.cookies.copy()
             flow(browser, base, True)
             assert (
@@ -431,7 +431,7 @@ def test_flow(binary, directory, issuer):
                     release.set()
                 callback_response = callback_result.result()
                 assert callback_response.status_code == 303
-                assert "oidc_error=1" in callback_response.headers["Location"]
+                assert "sso_error=sign_in_failed" in callback_response.headers["Location"]
             # This cookie jar still has the original session cookie.
             assert (
                 browser.get(base + "/auth/oidc/session", timeout=5).status_code == 401

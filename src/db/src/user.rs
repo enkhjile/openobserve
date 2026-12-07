@@ -196,7 +196,7 @@ pub async fn get_db_user_by_id(id: &str) -> anyhow::Result<Option<DBUser>> {
     else {
         return Ok(None);
     };
-    let orgs = infra::table::org_users::list_orgs_by_user_id(id).await?;
+    let orgs = infra::table::org_users::oidc::list_orgs_by_user_id(id).await?;
     Ok(Some(db_user_with_organizations(user.into(), orgs)))
 }
 

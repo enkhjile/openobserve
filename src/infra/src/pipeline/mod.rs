@@ -154,7 +154,7 @@ pub async fn init() -> Result<()> {
 /// Creates a pipeline entry in the table
 #[inline]
 pub async fn put(pipeline: &Pipeline) -> Result<()> {
-    if get_by_id(&pipeline.id).await.is_ok() {
+    if execution::stored(pipeline).await? {
         CLIENT.update(pipeline).await
     } else {
         CLIENT.put(pipeline).await

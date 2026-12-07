@@ -271,7 +271,7 @@ pub async fn recheck_dispatch(
 
 /// A template save under RBAC: an org-local custom template only.
 pub async fn authorize_template_save(template: &Template) -> Result<(), TemplateError> {
-    db::alerts::templates::ensure_rbac_local_mutation(&template.org_id, &template.name).await?;
+    db::alerts::templates::rbac::ensure_local_mutation(&template.org_id, &template.name).await?;
     if infra::rbac::enabled() && template.kind != TemplateKind::Custom {
         return Err(TemplateError::AuthorizationDenied);
     }

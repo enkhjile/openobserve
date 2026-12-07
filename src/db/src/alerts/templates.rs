@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-mod rbac;
+pub mod rbac;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -98,18 +98,9 @@ pub enum TemplateError {
     RefNotAllowedInField,
 }
 
-pub async fn ensure_rbac_local_mutation(org: &str, name: &str) -> Result<(), TemplateError> {
-    if infra::rbac::enabled() {
-        rbac::ensure_mutation_on(infra::db::get_orm_client_rw().await, org, name).await?;
-    }
-    Ok(())
-}
-
 pub async fn get(org_id: &str, name: &str) -> Result<Template, TemplateError> {
     if infra::rbac::enabled() {
-        return rbac::get_on(infra::db::get_orm_client_rw().await, org_id, name)
-            .await?
-            .ok_or(TemplateError::NotFound);
+        return rbac::get(org_id, name).await;
     }
     if !follows_alias(name) {
         return lookup(org_id, name).await;
@@ -296,7 +287,7 @@ pub async fn tuple_owners(
 
 pub async fn list(org_id: &str) -> Result<Vec<Template>, TemplateError> {
     if infra::rbac::enabled() {
-        return rbac::list_on(infra::db::get_orm_client_rw().await, org_id).await;
+        return rbac::list(org_id).await;
     }
     let cache = ALERTS_TEMPLATES.clone();
     if !cache.is_empty() {

@@ -70,7 +70,7 @@ async function load() {
     useLocalUserInfo("", true);
     useLocalCurrentUser("", true);
     store.dispatch("logout");
-    router.replace({ path: "/login", query: { oidc_error: "1" } });
+    router.replace({ path: "/login", query: { sso_error: "sign_in_failed" } });
     return;
   }
   // Cached results carry no user in their keys, so a replaced account's must be gone first;

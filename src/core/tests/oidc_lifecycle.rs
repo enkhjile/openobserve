@@ -66,6 +66,16 @@ async fn users_with_email(email: &str) -> usize {
         .len()
 }
 
+/// The OIDC copy of upstream's membership projection, so a sync that changes only one fails here.
+async fn assert_same_orgs(user_id: &str, email: &str) {
+    let copy = org_users::oidc::list_orgs_by_user_id(user_id)
+        .await
+        .unwrap();
+    let upstream = org_users::list_orgs_by_user(email).await.unwrap();
+    assert!(!upstream.is_empty());
+    assert_eq!(format!("{copy:?}"), format!("{upstream:?}"));
+}
+
 async fn establish(
     identity: VerifiedIdentity,
     headers: &HeaderMap,
@@ -171,6 +181,14 @@ async fn oidc_sessions_and_account_bindings_fail_closed() {
         .await
         .unwrap();
     assert_eq!(member.organizations.len(), 1);
+    organizations::add("team2", "Team 2", OrganizationType::Custom)
+        .await
+        .unwrap();
+    org_users::add("team2", &db_user.email, UserRole::Admin, "fixture", None)
+        .await
+        .unwrap();
+    assert_same_orgs(&first.user_id, &db_user.email).await;
+    org_users::remove("team2", &db_user.email).await.unwrap();
     assert_eq!(member.organizations[0].role, UserRole::Viewer);
     org_users::remove("team", &db_user.email).await.unwrap();
     org_users::add(

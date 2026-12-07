@@ -36,3 +36,14 @@ async fn rbac_rejects_report_execution_without_scoped_identity() {
     );
     assert_eq!(error.delivery_attempted(), Some(false));
 }
+
+#[test]
+fn a_report_send_refused_by_rbac_is_403_not_500() {
+    use axum::{http::StatusCode, response::Response};
+    let denied = Response::from(ReportError::SendReportError(
+        SendReportError::AuthorizationDenied,
+    ));
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let other = Response::from(ReportError::SendReportError(SendReportError::NoDashboards));
+    assert_eq!(other.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
