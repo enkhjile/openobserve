@@ -134,7 +134,7 @@ async fn run_slices(
     let searches = reqs.into_iter().enumerate().map(|(i, req)| {
         let trace_id = format!("{}-{label}{i}", ctx.trace_id);
         let (org_id, user_id) = (ctx.org_id.to_string(), ctx.user_id.to_string());
-        tokio::spawn(async move {
+        infra::rbac::caller::spawn(async move {
             // Streaming mode: a slice belongs to one extraction and is never cached on its own.
             crate::cache::search(
                 &trace_id,
