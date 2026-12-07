@@ -68,12 +68,14 @@ import ConstrainedPage from "@/components/common/ConstrainedPage.vue";
 import OPageLayout from "@/lib/core/PageLayout/OPageLayout.vue";
 import SectionRail from "@/components/common/SectionRail.vue";
 import { type SectionHubGroup, type SectionHubItem } from "@/components/common/SectionHub.vue";
-import { defineComponent, ref, onBeforeMount, onActivated, onUpdated, computed } from "vue";
+import { defineComponent, ref, onBeforeMount, onActivated, onUpdated, computed, watch } from "vue";
 import { raw, useI18nTyped, type I18nText } from "@/types/i18n";
 import { useStore } from "vuex";
 import { useRouter, useRoute } from "vue-router";
 import config from "@/aws-exports";
 import useIsMetaOrg from "@/composables/useIsMetaOrg";
+import { useOrgRole } from "@/composables/useOrgRole";
+import { deniedOrgAdmin, isOrgAdmin } from "@/utils/orgAdmin";
 import {
   checkFeatureAccess,
   buildFeatureGateContext,
@@ -81,9 +83,12 @@ import {
 } from "@/utils/enterpriseFeatures";
 import { featureState, menuState } from "@/utils/featureGate";
 import { isSlackSettingsVisible, readSlackOrgConfig } from "@/utils/slackSettings";
-import { assistantGlyph } from "@/components/ai-assistant/common/glyphs";
+import { orgDisplayName } from "@/composables/assistant/pure";
 import { PAGE_ACTIONS_SLOT_ID } from "./pageActionsSlot";
 import { SAVE_BAR_SLOT_ID } from "./saveBarSlot";
+
+// Org-wide AI settings; members keep their own notes in the assistant panel.
+const ADMIN_ONLY_ROUTES = new Set<unknown>(["assistantSettings", "aiToolsets", "aiMemory"]);
 
 export default defineComponent({
   name: "AppSettings",
@@ -96,6 +101,7 @@ export default defineComponent({
   setup() {
     const { t } = useI18nTyped();
     const store = useStore();
+    const { isRoot } = useOrgRole();
     const router: any = useRouter();
     const route = useRoute();
 
@@ -114,8 +120,11 @@ export default defineComponent({
       telephonySettings: "telephony",
       storageSettings: "storageSettings",
       cipherKeys: "cipher-keys",
-      aiToolsets: "assistant",
-      aiMemory: "assistant",
+      secrets: "secrets",
+      secretStoreStatus: "secret_store_status",
+      assistantSettings: "autobot",
+      aiToolsets: "ai_toolsets",
+      aiMemory: "ai_memory",
       license: "license",
       orgnizationManagement: "organization_management",
       userManagement: "user_management",
@@ -123,7 +132,6 @@ export default defineComponent({
       syntheticsLocations: "synthetics_locations",
       correlationSettings: "correlation_settings",
       slack: "slack",
-      assistantSettings: "assistant",
     };
 
     const settingsTab = ref(
@@ -142,6 +150,7 @@ export default defineComponent({
       "domain_management",
       "password_policy",
       "slack",
+      "autobot",
     ]);
     const isConstrainedSection = computed(() => CONSTRAINED_SECTIONS.has(activeSection.value));
     // Pages without a header of their own that put buttons in the shell's header.
@@ -203,6 +212,11 @@ export default defineComponent({
         toGeneral();
         return;
       }
+      // Org-wide AI settings are admin only; an unknown role (config still loading) does not redirect.
+      if (ADMIN_ONLY_ROUTES.has(name) && deniedOrgAdmin(store.state)) {
+        toGeneral();
+        return;
+      }
       // A cold load has no org config yet; redirecting then would bounce a valid deep link.
       const slackConfigLoaded = typeof store.state.zoConfig?.slack_enabled === "boolean";
       if (name === "slack" && slackConfigLoaded && !slackVisible.value) {
@@ -213,6 +227,8 @@ export default defineComponent({
     onBeforeMount(handleSettingsRouting);
     onActivated(handleSettingsRouting);
     onUpdated(handleSettingsRouting);
+    // A member's hidden rail does not re-render when the config lands, so react to the flag itself.
+    watch(() => deniedOrgAdmin(store.state), handleSettingsRouting);
 
     // Order the section groups appear in (hub + switcher).
     const settingsGroupOrder = [
@@ -250,7 +266,6 @@ export default defineComponent({
       const queryManagementAccess = checkFeatureAccess("queryManagement", featureGateCtx);
       const nodesAccess = checkFeatureAccess("nodes", featureGateCtx);
       const licenseAccess = checkFeatureAccess("license", featureGateCtx);
-      const assistantAccess = checkFeatureAccess("aiAssistant", featureGateCtx);
       // A locked license keeps the entry even where its runtime flag is off, so the lock stays discoverable.
       const syntheticsLicense = menuState(
         z?.features,
@@ -265,6 +280,17 @@ export default defineComponent({
       const queryManagementLicense = featureState(z?.features, "query_management");
       const aiToolsetsLicense = featureState(z?.features, "ai_toolsets");
       const aiAssistantLicense = featureState(z?.features, "ai_assistant");
+      // Toolsets and memory run inside the assistant, so either license closes both pages.
+      const aiToolsetsVisible =
+        aiToolsetsLicense !== "hidden" &&
+        aiAssistantLicense !== "hidden" &&
+        aiToolsetsAccess.visible &&
+        isOrgAdmin(store.state);
+      const aiToolsetsLicenseLocked =
+        aiToolsetsLicense === "locked" || aiAssistantLicense === "locked";
+      const aiAssistantAccess = checkFeatureAccess("aiAssistant", featureGateCtx);
+      const autobotVisible =
+        aiAssistantLicense !== "hidden" && aiAssistantAccess.visible && isOrgAdmin(store.state);
       const byobLicense = featureState(z?.features, "byob");
       const oncallLicense = menuState(z?.features, "oncall", z?.oncall_enabled !== false);
       const alertsLocked = featureState(z?.features, "alerts") === "locked";
@@ -297,6 +323,27 @@ export default defineComponent({
           visible: cipherKeysEnabled(z),
           dataTest: "management-cipher-key-tab",
           group: "Access & Security",
+        },
+        {
+          key: "secrets",
+          label: t("secrets.title"),
+          description: t("secrets.navDesc"),
+          icon: "lock",
+          to: { name: "secrets", query: { org_identifier: org } },
+          // The store API exists only in enterprise builds.
+          visible: config.isEnterprise == "true",
+          dataTest: "management-secrets-tab",
+          group: "Access & Security",
+        },
+        {
+          key: "secret_store_status",
+          label: t("secrets.rootStatus.title"),
+          description: t("secrets.rootStatus.navDesc"),
+          icon: "dns",
+          to: { name: "secretStoreStatus", query: { org_identifier: org } },
+          visible: config.isEnterprise == "true" && meta && isRoot.value,
+          dataTest: "management-secret-store-status-tab",
+          group: "Operations",
         },
         {
           key: "regex_patterns",
@@ -490,20 +537,42 @@ export default defineComponent({
           group: "Account",
         },
         {
-          key: "assistant",
-          label: t("assistant.settings.title"),
-          description: t("assistant.settings.railDesc"),
-          icon: assistantGlyph.assistant,
-          to: {
-            name: "assistantSettings",
-            params: { tab: "status" },
-            query: { org_identifier: org },
-          },
-          visible: aiAssistantLicense !== "hidden" && assistantAccess.visible,
-          locked: !assistantAccess.allowed,
-          lockedMessage: assistantAccess.message,
+          key: "autobot",
+          label: t("brand.autobot"),
+          description: t("settings.autobotDesc"),
+          icon: "assistant-spark",
+          to: { name: "assistantSettings", query: { org_identifier: org } },
+          visible: autobotVisible,
+          locked: !aiAssistantAccess.allowed,
+          lockedMessage: aiAssistantAccess.message,
           licenseLocked: aiAssistantLicense === "locked",
-          dataTest: "settings-assistant-tab",
+          dataTest: "autobot-settings-tab",
+          group: "Assistant",
+        },
+        {
+          key: "ai_toolsets",
+          label: t("aiToolset.header"),
+          description: t("settings.aiToolsetsDesc"),
+          icon: "build",
+          to: { name: "aiToolsets", query: { org_identifier: org } },
+          visible: aiToolsetsVisible,
+          locked: !aiToolsetsAccess.allowed,
+          lockedMessage: aiToolsetsAccess.message,
+          licenseLocked: aiToolsetsLicenseLocked,
+          dataTest: "ai-toolsets-tab",
+          group: "Assistant",
+        },
+        {
+          key: "ai_memory",
+          label: t("aiMemory.header"),
+          description: t("aiMemory.subtitle"),
+          icon: "psychology",
+          to: { name: "aiMemory", query: { org_identifier: org } },
+          visible: aiToolsetsVisible,
+          locked: !aiToolsetsAccess.allowed,
+          lockedMessage: aiToolsetsAccess.message,
+          licenseLocked: aiToolsetsLicenseLocked,
+          dataTest: "ai-memory-tab",
           group: "Assistant",
         },
         {
@@ -528,7 +597,10 @@ export default defineComponent({
 
     // The header describes the page for this organization; the rail keeps its shorter description.
     const pageSubtitles = computed<Record<string, string>>(() => {
-      const org = store.state.selectedOrganization?.label ?? "";
+      const selected = store.state.selectedOrganization;
+      const org = selected?.identifier
+        ? orgDisplayName(selected.identifier, selected, store.state.organizations)
+        : "";
       return {
         general: t("settings.generalSubtitle", { org }),
         organization: t("settings.orgSubtitle", { org }),

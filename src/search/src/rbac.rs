@@ -252,13 +252,10 @@ async fn authorize_statements<'a>(
     Ok(resources)
 }
 
-/// Checks the text the search will run, which can differ from the request's own SQL.
+/// `Sql::new` parses this text with the same parser and rewrites only the parsed statement.
 fn executed_sources(sql: &str, forbidden: &[String]) -> Result<Vec<TableReference>> {
-    // The same rewrite `Sql::new` applies before it resolves streams.
-    let sql = config::utils::query_select_utils::replace_o2_custom_patterns(sql)
-        .unwrap_or_else(|_| sql.to_owned());
-    reject_custom_functions(&sql, forbidden)?;
-    checked_sources(&sql)
+    reject_custom_functions(sql, forbidden)?;
+    checked_sources(sql)
 }
 
 fn reject_custom_functions(sql: &str, forbidden: &[String]) -> Result<()> {
@@ -361,11 +358,24 @@ mod tests {
     }
 
     #[test]
-    fn sources_come_from_the_sql_that_runs_not_the_request_text() {
-        let sql = "SELECT _timestamp FROM public_logs -- ::_o2_custom\r/*\nUNION ALL SELECT _timestamp FROM secret_logs\n-- */";
-        let sources = executed_sources(sql, &[]).unwrap();
-        assert!(sources.iter().any(|s| s.table() == "secret_logs"));
-        assert!(sources.iter().any(|s| s.table() == "public_logs"));
+    fn sources_match_the_streams_sql_new_resolves() {
+        for sql in [
+            "SELECT _timestamp FROM public_logs -- ::_o2_custom\r/*\nUNION ALL SELECT _timestamp FROM secret_logs\n-- */",
+            "SELECT _timestamp FROM public_logs /* -- */ UNION ALL SELECT _timestamp FROM secret_logs",
+            "SELECT _timestamp FROM public_logs WHERE a = 'x::_o2_custom' UNION ALL SELECT _timestamp FROM secret_logs",
+        ] {
+            let tables = |refs: Vec<TableReference>| {
+                let mut names: Vec<String> = refs.iter().map(|r| r.table().to_owned()).collect();
+                names.sort();
+                names
+            };
+            let resolved = config::meta::sql::resolve_stream_names_with_type(sql).unwrap();
+            assert_eq!(
+                tables(executed_sources(sql, &[]).unwrap()),
+                tables(resolved),
+                "{sql:?}"
+            );
+        }
     }
 
     #[test]

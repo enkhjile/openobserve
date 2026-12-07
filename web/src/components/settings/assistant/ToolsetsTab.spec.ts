@@ -25,6 +25,7 @@ import assistantSettings from "@/services/assistant_settings";
 import { readEditorDraft, writeEditorDraft } from "@/utils/drafts/editorDraftStore";
 
 import ToolsetsTab from "./ToolsetsTab.vue";
+import { pushToolsetForm } from "./toolsetFormHistory";
 import { settingsHarness } from "./assistantSettings.test-helpers";
 import en from "@/locales/languages/en-US.json";
 
@@ -88,7 +89,7 @@ async function settle() {
 async function mountTab(rows: unknown[] = ROWS, zoConfig: Record<string, unknown> = {}) {
   vi.mocked(aiToolsets.list).mockResolvedValue({ data: { toolsets: rows } } as never);
   const h = settingsHarness(zoConfig);
-  await h.router.push("/settings/assistant/toolsets");
+  await h.router.push("/settings/ai_toolsets");
   const w = mount(ToolsetsTab, { global: { plugins: h.plugins }, attachTo: document.body });
   await settle();
   // OTable holds its loading state for a moment, so the rows land a few ticks after the data.
@@ -265,7 +266,7 @@ describe("ToolsetsTab", () => {
       data: { toolsets: [row], can_create: false },
     } as never);
     const h = settingsHarness({});
-    await h.router.push("/settings/assistant/toolsets");
+    await h.router.push("/settings/ai_toolsets");
     const w = mount(ToolsetsTab, { global: { plugins: h.plugins }, attachTo: document.body });
     wrapper = w;
     await settle();
@@ -273,6 +274,33 @@ describe("ToolsetsTab", () => {
     expect(w.find('[data-test="ai-toolsets-add-btn"]').exists()).toBe(false);
     expect(w.find('[data-test="ai-toolset-pagerduty-edit"]').exists()).toBe(true);
     expect(menuAction(w, "delete").exists()).toBe(true);
+    expect(w.find('[data-test="o2-table-th-actions"]').exists()).toBe(true);
+  });
+
+  it("shows a viewer no Edit or Delete and never opens the form, so nothing is discovered", async () => {
+    const row = { ...ROWS[0], enabled: true, status: { state: "ok" } };
+    vi.mocked(aiToolsets.list).mockImplementation(
+      async (_org, params) =>
+        ({
+          data: { toolsets: params?.permission === "update" ? [] : [row], can_create: false },
+        }) as never,
+    );
+    const h = settingsHarness({});
+    await h.router.push("/settings/ai_toolsets?action=edit&id=1");
+    const w = mount(ToolsetsTab, { global: { plugins: h.plugins }, attachTo: document.body });
+    wrapper = w;
+    await settle();
+    await vi.waitFor(() => expect(w.find('[data-test="o2-table-row-0"]').exists()).toBe(true));
+    expect(aiToolsets.list).toHaveBeenCalledWith(expect.anything(), {
+      limit: 100000,
+      permission: "update",
+    });
+    expect(w.find('[data-test="ai-toolset-pagerduty-edit"]').exists()).toBe(false);
+    expect(menuAction(w, "delete").exists()).toBe(false);
+    expect(w.find('[data-test="o2-table-th-actions"]').exists()).toBe(false);
+    expect(w.find('[data-test="ai-toolset-form"]').exists()).toBe(false);
+    expect(aiToolsets.get).not.toHaveBeenCalled();
+    expect(h.router.currentRoute.value.query).toEqual({});
   });
 
   it("drops a create link the caller may not use, so the page never titles a missing form", async () => {
@@ -280,7 +308,7 @@ describe("ToolsetsTab", () => {
       data: { toolsets: ROWS, can_create: false },
     } as never);
     const h = settingsHarness({});
-    await h.router.push("/settings/assistant/toolsets?action=add&kind=mcp");
+    await h.router.push("/settings/ai_toolsets?action=add&kind=mcp");
     const w = mount(ToolsetsTab, { global: { plugins: h.plugins }, attachTo: document.body });
     wrapper = w;
     await settle();
@@ -358,7 +386,7 @@ describe("ToolsetsTab", () => {
       data: { ...ROWS[0], data: { url: "https://x", headers: { Authorization: "***" } } },
     } as never);
     const h = settingsHarness();
-    await h.router.push("/settings/assistant/toolsets?action=edit&id=1");
+    await h.router.push("/settings/ai_toolsets?action=edit&id=1");
     const w = (wrapper = mount(ToolsetsTab, {
       global: { plugins: h.plugins },
       attachTo: document.body,
@@ -380,6 +408,40 @@ describe("ToolsetsTab", () => {
     await settle();
     expect(router.currentRoute.value.query.action).toBe("add");
     expect(w.find('[data-test="ai-toolset-form"]').exists()).toBe(true);
+  });
+
+  it("pops every form step on close, so browser Back never reopens the form", async () => {
+    vi.mocked(aiToolsets.prebuilt).mockResolvedValue({ data: { presets: [] } } as never);
+    const { w, router } = await mountTab();
+    wrapper = w;
+    await w.find('[data-test="ai-toolsets-add-btn"]').trigger("click");
+    await settle();
+    await pushToolsetForm(router, { action: "add", kind: "mcp" });
+    await settle();
+    await w.get('[data-test="ai-toolset-cancel-btn"]').trigger("click");
+    await settle();
+    expect(router.currentRoute.value.query).toEqual({});
+
+    router.back();
+    await settle();
+    expect(router.currentRoute.value.query.action).toBeUndefined();
+  });
+
+  it("replaces a form opened by URL with the list, after popping its later steps", async () => {
+    vi.mocked(aiToolsets.prebuilt).mockResolvedValue({ data: { presets: [] } } as never);
+    const { w, router } = await mountTab();
+    wrapper = w;
+    await router.push({ query: { action: "add" } });
+    await settle();
+    await pushToolsetForm(router, { action: "add", kind: "mcp" });
+    await settle();
+    await w.get('[data-test="ai-toolset-cancel-btn"]').trigger("click");
+    await settle();
+    expect(router.currentRoute.value.query).toEqual({});
+
+    router.back();
+    await settle();
+    expect(router.currentRoute.value.query.action).toBeUndefined();
   });
 
   it("closes the form with its type step's query too", async () => {

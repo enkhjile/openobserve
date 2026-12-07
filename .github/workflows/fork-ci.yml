@@ -109,6 +109,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # Fork date tags (vYYYY.MM.DD) outrank upstream's semver release floors, which upstream's tests forbid.
+      - name: Drop fork release tags
+        run: git tag -l 'v20[0-9][0-9].*' | xargs -r git tag -d
       - uses: ./.github/actions/github-auth
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:

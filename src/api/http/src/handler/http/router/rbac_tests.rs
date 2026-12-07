@@ -29,6 +29,7 @@ async fn token_probe(request: Request) -> Response {
         is_internal_user: false,
         token_name: Some("collector".to_owned()),
         delegation: None,
+        mcp: None,
     };
     if let Err(response) = authorize(&mut parts, &credential, &mut result).await {
         return response;

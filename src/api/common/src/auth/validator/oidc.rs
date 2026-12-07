@@ -75,6 +75,7 @@ pub(super) async fn validate_session(
         is_internal_user: !record.is_external,
         token_name: None,
         delegation: None,
+        mcp: None,
     })
 }
 

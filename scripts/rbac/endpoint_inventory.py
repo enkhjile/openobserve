@@ -50,6 +50,7 @@ EXTERNAL_ROUTERS = {
 ROUTER_HELPERS = {
     "Router::new", "SwaggerUi::new", "middleware::from_fn", "openapi::ApiDoc::openapi",
     "DefaultBodyLimit::max", "RequestDecompressionLayer::new", "std::ptr::eq", "org_from_path", "routed_path",
+    "Some", "o2_ratelimit::middleware::RateLimitLayer::new_with_extractor",
 }
 METHODS = ("get", "post", "put", "delete", "patch", "head", "options", "trace", "any")
 

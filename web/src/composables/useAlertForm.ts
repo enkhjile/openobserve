@@ -124,6 +124,7 @@ import {
   type ForecastAlert,
 } from "@/utils/alerts/forecastAlert";
 import { createAlertsContextProvider, contextRegistry } from "@/composables/contextProviders";
+import { useActiveFolderContext } from "@/composables/contextProviders/activeFolder";
 import { toast } from "@/lib/feedback/Toast/useToast";
 import { anomalyWhereClause, toDetectionFunctionSql } from "@/utils/alerts/anomalySqlBuilder";
 import { invalidateSiemDetections } from "@/composables/security/useSiemDetections";
@@ -220,6 +221,8 @@ export const defaultAlertValue: any = () => {
     // Off by default: a recovery is a new outbound message class, so it is opted into.
     notify_on_recovery: false,
     recovery_destinations: [],
+    // Empty = warning-level sends use `destinations`, same as every other level.
+    warning_destinations: [],
     // Seconds the condition must stay clear before recovering. 0 = immediately.
     keep_firing_for: 0,
     // Off by default: on, a still-firing alert sends nothing until its state changes.
@@ -905,6 +908,7 @@ export function useAlertForm(props: AlertFormProps, emit: AlertFormEmit) {
       (Array.isArray(activeFolderId.value) ? activeFolderId.value[0] : activeFolderId.value) ||
         "default",
     );
+  useActiveFolderContext("alerts", currentFolder);
   /** The org and folder a save writes to, read once when the save starts. */
   const saveTargetNow = (): SaveTarget => ({
     org: store.state.selectedOrganization.identifier,
@@ -1879,6 +1883,10 @@ export function useAlertForm(props: AlertFormProps, emit: AlertFormEmit) {
     setF("recovery_destinations", destinations);
   };
 
+  const updateWarningDestinations = (destinations: any[]) => {
+    setF("warning_destinations", destinations);
+  };
+
   const updateWorkflows = (workflows: any[]) => {
     setF("workflows", workflows);
   };
@@ -2806,6 +2814,7 @@ export function useAlertForm(props: AlertFormProps, emit: AlertFormEmit) {
       // Same guard: the full swap above drops any key the GET omitted, and an undefined list
       // would make the edit-save wipe the override.
       if (!Array.isArray(data.recovery_destinations)) data.recovery_destinations = [];
+      if (!Array.isArray(data.warning_destinations)) data.warning_destinations = [];
       // BE stores seconds; the form field displays minutes (mirrors the
       // frequency field's display unit). Falls back to 0 for any alert type
       // where the field is absent from the GET response (older cached
@@ -3552,6 +3561,7 @@ export function useAlertForm(props: AlertFormProps, emit: AlertFormEmit) {
     refreshTemplates,
     updateDestinations,
     updateRecoveryDestinations,
+    updateWarningDestinations,
     updateWorkflows,
     updateTab,
     handleGoToSqlEditor,
