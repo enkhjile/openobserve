@@ -13,6 +13,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+pub mod oidc;
+
 use core::convert::Into;
 
 use config::{
@@ -467,13 +469,7 @@ fn email_eq_ignoring_case(email: &str) -> SimpleExpr {
 }
 
 async fn list_orgs_where(filter: SimpleExpr) -> Result<Vec<UserOrgExpandedRecord>, errors::Error> {
-    list_orgs_where_on(get_orm_client_ro().await, filter).await
-}
-
-async fn list_orgs_where_on<C: ConnectionTrait>(
-    client: &C,
-    filter: SimpleExpr,
-) -> Result<Vec<UserOrgExpandedRecord>, errors::Error> {
+    let client = get_orm_client_ro().await;
     let records = Entity::find()
         .filter(filter)
         .order_by(Column::CreatedAt, Order::Desc)
@@ -664,16 +660,6 @@ pub async fn list_orgs_by_user(email: &str) -> Result<Vec<UserOrgExpandedRecord>
         Expr::expr(Func::lower(Expr::col((Entity, Column::Email)))).eq(email.to_lowercase()),
     )
     .await
-}
-
-/// Compare the canonical foreign key exactly so the (email, org_id) index serves session checks.
-pub async fn list_orgs_by_user_id(id: &str) -> Result<Vec<UserOrgExpandedRecord>, errors::Error> {
-    let email = Query::select()
-        .column(users::Column::Email)
-        .from(users::Entity)
-        .and_where(users::Column::Id.eq(id))
-        .to_owned();
-    list_orgs_where_on(get_orm_client_rw().await, Column::Email.in_subquery(email)).await
 }
 
 /// Every membership of the users row spelled `stored_email`, through the `(email, org_id)` index:

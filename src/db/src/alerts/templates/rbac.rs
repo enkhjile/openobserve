@@ -14,10 +14,29 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use config::meta::destinations::Template;
-use infra::table::entity::templates;
+use infra::{db::get_orm_client_rw, table::entity::templates};
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, Statement};
 
 use super::TemplateError;
+
+/// Refuses an RBAC change to a template another org's destination or alert still uses.
+pub async fn ensure_local_mutation(org: &str, name: &str) -> Result<(), TemplateError> {
+    if infra::rbac::enabled() {
+        ensure_mutation_on(get_orm_client_rw().await, org, name).await?;
+    }
+    Ok(())
+}
+
+/// The org's own row from the primary: RBAC reads skip the cache and the `_meta` fallback.
+pub(super) async fn get(org: &str, name: &str) -> Result<Template, TemplateError> {
+    get_on(get_orm_client_rw().await, org, name)
+        .await?
+        .ok_or(TemplateError::NotFound)
+}
+
+pub(super) async fn list(org: &str) -> Result<Vec<Template>, TemplateError> {
+    list_on(get_orm_client_rw().await, org).await
+}
 
 pub(super) async fn get_on<C: ConnectionTrait>(
     client: &C,

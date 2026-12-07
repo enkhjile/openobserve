@@ -19,6 +19,7 @@ use std::collections::BTreeSet;
 
 use axum::response::Response;
 use config::meta::{
+    alerts::alert::Alert,
     dashboards::{Dashboard, ListDashboardsParams},
     folder::{Folder, FolderType},
 };
@@ -119,6 +120,28 @@ impl CompositeAccess {
             detail["evaluation"] = serde_json::Value::Null;
         }
     }
+}
+
+/// Binds a saved alert to its author; any refusal is the same 403.
+pub(crate) async fn bind_alert(
+    alert: &mut Alert,
+    org_id: &str,
+    user_id: &str,
+) -> Result<(), Response> {
+    openobserve_core::alerts::rbac::bind(alert, org_id, user_id)
+        .await
+        .map_err(|_| MetaHttpResponse::forbidden("Alert authorization denied"))
+}
+
+/// The `(alert_id, name, folder_id)` parents the user may read.
+pub(crate) async fn readable_parents(
+    user_id: &str,
+    org_id: &str,
+    mut parents: Vec<(String, String, String)>,
+) -> Result<Vec<(String, String, String)>, Response> {
+    let readable = Readable::of_user(user_id, org_id, ResourceKind::Alert).await?;
+    readable.retain(&mut parents, |(id, ..)| id);
+    Ok(parents)
 }
 
 /// Anomaly configs have no RBAC resource, so a batch naming one is refused whole.

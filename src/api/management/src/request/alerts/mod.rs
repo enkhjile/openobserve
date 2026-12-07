@@ -482,9 +482,8 @@ pub async fn create_alert(
     {
         return resp;
     }
-    let bound = openobserve_core::alerts::rbac::bind(&mut alert, &org_id, &user_email.user_id);
-    if bound.await.is_err() {
-        return MetaHttpResponse::forbidden("Alert authorization denied");
+    if let Err(denied) = crate::rbac::bind_alert(&mut alert, &org_id, &user_email.user_id).await {
+        return denied;
     }
     alert.last_edited_by = Some(user_email.user_id.clone());
 
@@ -2622,9 +2621,8 @@ pub async fn update_alert(
     }
     alert.last_edited_by = Some(user_email.user_id.clone());
     alert.id = Some(alert_id);
-    let bound = openobserve_core::alerts::rbac::bind(&mut alert, &org_id, &user_email.user_id);
-    if bound.await.is_err() {
-        return MetaHttpResponse::forbidden("Alert authorization denied");
+    if let Err(denied) = crate::rbac::bind_alert(&mut alert, &org_id, &user_email.user_id).await {
+        return denied;
     }
     #[cfg(feature = "enterprise")]
     if let Err(resp) = security::validate_detection(&org_id, None, &alert).await {
@@ -2902,8 +2900,7 @@ async fn readable_parent_snapshot(
 ) -> (Vec<serde_json::Value>, usize) {
     #[cfg(not(feature = "enterprise"))]
     let _ = (org_id, user_id);
-    let kind = infra::rbac::ResourceKind::Alert;
-    let Ok(readable) = crate::rbac::Readable::of_user(user_id, org_id, kind).await else {
+    let Ok(parents) = crate::rbac::readable_parents(user_id, org_id, parents).await else {
         return (Vec::new(), 0);
     };
     let mut references = Vec::new();
@@ -2917,9 +2914,6 @@ async fn readable_parent_snapshot(
         security::hidden_siem_among(org_id, user_id, &ids).await
     };
     for (alert_id, name, folder_id) in parents {
-        if !readable.contains(&alert_id) {
-            continue;
-        }
         #[cfg(feature = "enterprise")]
         if hidden_siem.contains(&alert_id)
             || !check_permissions(

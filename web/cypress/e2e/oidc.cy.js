@@ -236,8 +236,10 @@ describe("OSS OIDC login", () => {
   });
 
   it("shows a generic failure without echoing provider error details", () => {
-    openLogin({}, "?oidc_error=1&error_description=private-provider-details");
-    cy.get('[data-test="oidc-error"]').should("be.visible").and("contain", "SSO sign-in failed");
+    openLogin({}, "?sso_error=sign_in_failed&error_description=private-provider-details");
+    cy.get('[data-test="login-sso-error-banner"]')
+      .should("be.visible")
+      .and("contain", "Sign-in failed. Contact your administrator.");
     cy.get("body").should("not.contain", "private-provider-details");
   });
 });

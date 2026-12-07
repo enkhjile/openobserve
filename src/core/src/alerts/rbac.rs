@@ -271,11 +271,16 @@ pub async fn recheck_dispatch(
 
 /// A template save under RBAC: an org-local custom template only.
 pub async fn authorize_template_save(template: &Template) -> Result<(), TemplateError> {
-    db::alerts::templates::ensure_rbac_local_mutation(&template.org_id, &template.name).await?;
+    db::alerts::templates::rbac::ensure_local_mutation(&template.org_id, &template.name).await?;
     if infra::rbac::enabled() && template.kind != TemplateKind::Custom {
         return Err(TemplateError::AuthorizationDenied);
     }
     Ok(())
+}
+
+/// A template delete under RBAC: an org-local template only.
+pub async fn authorize_template_delete(org_id: &str, name: &str) -> Result<(), TemplateError> {
+    db::alerts::templates::rbac::ensure_local_mutation(org_id, name).await
 }
 
 /// The destination approved for the alert's recorded subject.

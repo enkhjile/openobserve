@@ -44,14 +44,27 @@ pub async fn by_id(org: &str, id: &str) -> Result<Option<PipelineExecution>> {
     )
 }
 
-/// Chooses insert or update from the primary store, so a lagging replica cannot pair a new
-/// subject with an old definition.
-pub async fn put(pipeline: &Pipeline) -> Result<()> {
-    if by_id(&pipeline.org, &pipeline.id).await?.is_some() {
-        super::CLIENT.update(pipeline).await
+/// Whether the primary store holds the pipeline, so a lagging replica cannot make
+/// [`super::put`] pair a new subject with an old definition.
+pub async fn stored(pipeline: &Pipeline) -> Result<bool> {
+    let sql = "SELECT COUNT(*) FROM pipeline WHERE org = $1 AND id = $2";
+    let count: i64 = if matches!(
+        config::meta::meta_store::MetaStore::from(config::get_config().common.meta_store.as_str()),
+        config::meta::meta_store::MetaStore::PostgreSQL
+    ) {
+        sqlx::query_scalar(sql)
+            .bind(&pipeline.org)
+            .bind(&pipeline.id)
+            .fetch_one(&crate::db::postgres::CLIENT_RW.clone())
+            .await?
     } else {
-        super::CLIENT.put(pipeline).await
-    }
+        sqlx::query_scalar(sql)
+            .bind(&pipeline.org)
+            .bind(&pipeline.id)
+            .fetch_one(&crate::db::sqlite::CLIENT_RW.clone())
+            .await?
+    };
+    Ok(count > 0)
 }
 
 /// The identity a pipeline written now runs as: the saving request's caller, else none.

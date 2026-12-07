@@ -22,6 +22,7 @@ use axum::{
     routing::{get, post},
 };
 use config::oidc::Oidc;
+use openobserve_api_common::auth::sso_identity::SSO_LOGIN_FAILED;
 use openobserve_core::extensions::oidc::{self, browser_transactions};
 use serde::{Deserialize, Serialize};
 
@@ -125,7 +126,11 @@ async fn callback(headers: HeaderMap, Query(query): Query<Callback>) -> Response
         Err(err) => {
             // The chain names the failed check; the callback query never enters it.
             log::warn!("[OIDC] sign-in failed: {err:#}");
-            Redirect::to(&format!("{}/web/login?oidc_error=1", cfg.common.base_uri)).into_response()
+            let login = format!(
+                "{}/web/login?sso_error={SSO_LOGIN_FAILED}",
+                cfg.common.base_uri
+            );
+            Redirect::to(&login).into_response()
         }
     };
     if let Some((_, name)) = transaction {

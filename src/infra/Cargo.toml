@@ -12,7 +12,6 @@ test-utils = []
 
 [dependencies]
 aes-siv.workspace = true
-openobserve-rbac.workspace = true
 anyhow.workspace = true
 arc-swap.workspace = true
 arrow.workspace = true
@@ -59,6 +58,7 @@ tower.workspace = true
 zeroize.workspace = true
 opentelemetry.workspace = true
 proto.workspace = true
+openobserve-rbac.workspace = true
 
 [dev-dependencies]
 collapse.workspace = true

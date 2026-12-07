@@ -13,6 +13,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+pub mod oidc;
+
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -183,21 +185,6 @@ pub async fn get_db_user(name: &str) -> Result<DBUser, anyhow::Error> {
 
     let orgs = org_users::list_orgs_by_user(name).await?;
     Ok(db_user_with_organizations(user, orgs))
-}
-
-/// Read the immutable account and its current memberships from the writer for session validation.
-pub async fn get_db_user_by_id(id: &str) -> anyhow::Result<Option<DBUser>> {
-    use sea_orm::EntityTrait;
-
-    let client = db::get_orm_client_rw().await;
-    let Some(user) = infra::table::entity::users::Entity::find_by_id(id.to_owned())
-        .one(client)
-        .await?
-    else {
-        return Ok(None);
-    };
-    let orgs = infra::table::org_users::list_orgs_by_user_id(id).await?;
-    Ok(Some(db_user_with_organizations(user.into(), orgs)))
 }
 
 fn db_user_with_organizations(

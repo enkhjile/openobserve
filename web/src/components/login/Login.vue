@@ -45,14 +45,6 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
         :content="ssoSignInFailedText"
         data-test="login-sso-error-banner"
       />
-      <OBanner
-        v-if="oidcError"
-        variant="error"
-        dense
-        class="mb-3"
-        :content="t('login.oidcError')"
-        data-test="oidc-error"
-      />
 
       <div v-if="showSSO" class="flex justify-center">
         <OButton
@@ -231,7 +223,6 @@ export default defineComponent({
 
     const loginAsInternalUser = ref(false);
     const loginError = ref("");
-    const oidcError = computed(() => router.currentRoute.value.query.oidc_error === "1");
     // Any failed SSO sign-in lands here; retrying SSO at once would only loop back.
     const ssoError = computed(() => router.currentRoute.value.query.sso_error);
     const queryText = (key: string) => {
@@ -280,10 +271,8 @@ export default defineComponent({
     });
 
     const showSSO = computed(() => {
-      return (
-        store.state.zoConfig.oidc_enabled === true ||
-        (store.state.zoConfig.sso_enabled && config.isEnterprise === "true")
-      );
+      if (oidc.enabled()) return true;
+      return store.state.zoConfig.sso_enabled && config.isEnterprise === "true";
     });
 
     const showInternalLogin = computed(() => {
@@ -319,10 +308,7 @@ export default defineComponent({
     };
 
     const loginWithSSo = async (connector?: string) => {
-      if (store.state.zoConfig.oidc_enabled === true) {
-        window.location.assign(oidc.loginUrl());
-        return;
-      }
+      if (oidc.startSignIn()) return;
       // index.html already asked for dex_login; a second request would overwrite the login-state cookie it set.
       const fastPath = (window as any).__o2SsoFastPath;
       delete (window as any).__o2SsoFastPath;
@@ -543,7 +529,6 @@ export default defineComponent({
       getImageURL,
       loginAsInternalUser,
       loginError,
-      oidcError,
       ssoSignInFailed,
       ssoSignInFailedText,
       ssoCodePage,

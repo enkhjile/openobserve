@@ -32,7 +32,6 @@
 <script setup lang="ts">
 import { ref } from "vue";
 import { isAxiosError } from "axios";
-import { useRouter } from "vue-router";
 import { useStore } from "vuex";
 import OButton from "@/lib/core/Button/OButton.vue";
 import OBanner from "@/lib/feedback/Banner/OBanner.vue";
@@ -49,7 +48,6 @@ import { expireSession } from "@/utils/sessionServices";
 import { useLocalCurrentUser, useLocalUserInfo } from "@/utils/storage";
 
 const { t } = useI18nTyped();
-const router = useRouter();
 const store = useStore();
 const state = ref<"loading" | "no-organization" | "failed">("loading");
 
@@ -67,10 +65,7 @@ async function load() {
       state.value = "failed";
       return;
     }
-    useLocalUserInfo("", true);
-    useLocalCurrentUser("", true);
-    store.dispatch("logout");
-    router.replace({ path: "/login", query: { oidc_error: "1" } });
+    expireSession(store, { signInFailed: true });
     return;
   }
   // Cached results carry no user in their keys, so a replaced account's must be gone first;

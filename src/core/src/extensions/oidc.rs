@@ -456,7 +456,7 @@ fn binding_allowed(cfg: &Oidc, links: &HashMap<String, AccountLink>, binding: &B
 }
 
 async fn bound_account(user_id: &str, email: &str) -> Result<DBUser> {
-    let user = db::user::get_db_user_by_id(user_id)
+    let user = db::user::oidc::get_db_user_by_id(user_id)
         .await
         .context(SessionUnavailable)?
         .context("deleted OIDC account")?;

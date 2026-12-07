@@ -113,10 +113,9 @@ describe("OidcCallback", () => {
 
   it("does not authenticate a refused session and shows the generic login error", async () => {
     vi.mocked(oidc.session).mockRejectedValue({ isAxiosError: true, response: { status: 401 } });
-    const replace = vi.spyOn(router, "replace");
     await mountView();
     expect(store.dispatch).not.toHaveBeenCalledWith("login", expect.anything());
-    expect(replace).toHaveBeenCalledWith({ path: "/login", query: { oidc_error: "1" } });
+    expect(expireSession).toHaveBeenCalledWith(store, { signInFailed: true });
   });
 
   it("revokes the session before leaving when the organizations are refused", async () => {

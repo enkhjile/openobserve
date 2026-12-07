@@ -14,7 +14,14 @@ export interface OidcSessionProfile {
 export const authClient = () =>
   axios.create({ baseURL: store.state.API_ENDPOINT, withCredentials: true });
 const oidc = {
+  enabled: () => store.state.zoConfig.oidc_enabled === true,
   loginUrl: () => `${store.state.API_ENDPOINT.replace(/\/$/, "")}/auth/oidc/login`,
+  // False leaves the sign-in to Dex; true means the page is already leaving for the OIDC provider.
+  startSignIn: () => {
+    if (!oidc.enabled()) return false;
+    window.location.assign(oidc.loginUrl());
+    return true;
+  },
   session: async (): Promise<OidcSessionProfile> =>
     (await authClient().get<OidcSessionProfile>("/auth/oidc/session")).data,
   logout: async (): Promise<void> => {
