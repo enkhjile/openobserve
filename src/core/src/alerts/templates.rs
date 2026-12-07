@@ -256,7 +256,7 @@ pub async fn delete(org_id: &str, name: &str) -> Result<(), TemplateError> {
     {
         return Err(TemplateError::NotFound);
     }
-    db::alerts::templates::rbac::ensure_local_mutation(org_id, name).await?;
+    super::rbac::authorize_template_delete(org_id, name).await?;
     let used = used_by(org_id, name).await?;
     if let Some(by) = used.bindings_outside_caches() {
         return Err(TemplateError::DeleteWithBinding(by));

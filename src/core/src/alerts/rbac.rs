@@ -278,6 +278,11 @@ pub async fn authorize_template_save(template: &Template) -> Result<(), Template
     Ok(())
 }
 
+/// A template delete under RBAC: an org-local template only.
+pub async fn authorize_template_delete(org_id: &str, name: &str) -> Result<(), TemplateError> {
+    db::alerts::templates::rbac::ensure_local_mutation(org_id, name).await
+}
+
 /// The destination approved for the alert's recorded subject.
 async fn approved_destination(
     alert: &Alert,

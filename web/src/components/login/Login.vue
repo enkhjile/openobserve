@@ -271,7 +271,7 @@ export default defineComponent({
     });
 
     const showSSO = computed(() => {
-      if (oidc.enabled(store)) return true;
+      if (oidc.enabled()) return true;
       return store.state.zoConfig.sso_enabled && config.isEnterprise === "true";
     });
 
@@ -308,7 +308,7 @@ export default defineComponent({
     };
 
     const loginWithSSo = async (connector?: string) => {
-      if (oidc.startSignIn(store)) return;
+      if (oidc.startSignIn()) return;
       // index.html already asked for dex_login; a second request would overwrite the login-state cookie it set.
       const fastPath = (window as any).__o2SsoFastPath;
       delete (window as any).__o2SsoFastPath;
