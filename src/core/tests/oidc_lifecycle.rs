@@ -253,6 +253,7 @@ async fn oidc_sessions_and_account_bindings_fail_closed() {
     infra::table::sessions::set_with_expiry(
         &key,
         &serde_json::to_string(&session).unwrap(),
+        chrono::Utc::now().timestamp_micros(),
         chrono::Utc::now().timestamp_micros() - 1,
     )
     .await
@@ -270,6 +271,7 @@ async fn oidc_sessions_and_account_bindings_fail_closed() {
     infra::table::sessions::set_with_expiry(
         &legacy_key,
         &serde_json::to_string(&session).unwrap(),
+        chrono::Utc::now().timestamp_micros(),
         session.expires_at * 1_000_000,
     )
     .await
@@ -292,6 +294,7 @@ async fn oidc_sessions_and_account_bindings_fail_closed() {
     db::session::set_with_expiry(
         &broken_key,
         "malformed",
+        chrono::Utc::now().timestamp_micros(),
         (chrono::Utc::now().timestamp() + 300) * 1_000_000,
     )
     .await

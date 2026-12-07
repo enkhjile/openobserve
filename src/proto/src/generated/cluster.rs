@@ -1190,8 +1190,6 @@ pub struct SearchQuery {
     pub uses_zo_fn: bool,
     #[prost(string, tag = "13")]
     pub query_fn: ::prost::alloc::string::String,
-    #[prost(bool, tag = "14")]
-    pub skip_wal: bool,
     #[prost(int64, tag = "16")]
     pub histogram_interval: i64,
     #[prost(string, optional, tag = "17")]
@@ -3556,6 +3554,8 @@ pub struct StreamingAggsExecNode {
     >,
     #[prost(bool, tag = "8")]
     pub overwrite_cache: bool,
+    #[prost(bool, tag = "9")]
+    pub slice_only: bool,
 }
 /// Search request
 #[derive(Clone, PartialEq, ::prost::Message)]

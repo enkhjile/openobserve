@@ -395,7 +395,7 @@ fn strip_anomaly_runtime_state(obj: &mut serde_json::Map<String, serde_json::Val
     ),
     extensions(
         ("x-o2-ratelimit" = json!({"module": "Alerts", "operation": "create"})),
-        ("x-o2-mcp" = json!({"description": "Create a new alert rule with flexible query options. IMPORTANT: Keep a name the user gave exactly as written (it may not contain spaces, /, :, #, ?, &, % or quotes); use snake_case only for a name you pick yourself. Destinations must name existing destinations and may be empty. QueryCondition supports 3 query types: (1) Custom - uses conditions, aggregation, vrl_function, search_event_type, multi_time_range; (2) SQL - uses sql, vrl_function, search_event_type; (3) PromQL - uses promql, promql_condition, multi_time_range", "category": "alerts"}))
+        ("x-o2-mcp" = json!({"enabled": true, "readOnlyHint": false, "description": "Create a new alert rule with flexible query options. Set the top-level folder argument to the destination alert folder ID. IMPORTANT: Keep a name the user gave exactly as written (it may not contain spaces, /, :, #, ?, &, % or quotes); use snake_case only for a name you pick yourself. Destinations must name existing destinations and may be empty. QueryCondition supports 3 query types: (1) Custom - uses conditions, aggregation, vrl_function, search_event_type, multi_time_range; (2) SQL - uses sql, vrl_function, search_event_type; (3) PromQL - uses promql, promql_condition, multi_time_range", "category": "alerts"}))
     )
 )]
 pub async fn create_alert(
@@ -546,6 +546,17 @@ async fn create_composite_alert(
     {
         return composite_access_error(children);
     }
+    #[cfg(feature = "enterprise")]
+    if let Err(resp) = security::guard_siem(
+        org_id,
+        &user_id,
+        "POST",
+        security::marks_siem(req.alert.context_attributes.as_ref()),
+    )
+    .await
+    {
+        return resp;
+    }
     let input = composite_input(None, org_id, folder_id, user_id, req.alert, condition);
     match openobserve_core::alerts::composite::create_composite(input).await {
         Ok(definition) => {
@@ -583,15 +594,30 @@ async fn update_composite_alert(
     {
         return composite_access_error(children);
     }
-    let current = openobserve_core::alerts::composite::get_composite(org_id, id)
-        .await
-        .ok()
-        .flatten();
+    // A failed read must not pass for "no stored composite": the checks below read the stored row.
+    let current = match openobserve_core::alerts::composite::get_composite(org_id, id).await {
+        Ok(current) => current,
+        Err(error) => return composite_error_response(error),
+    };
     #[cfg(feature = "enterprise")]
     if let Some(current) = &current
         && composite_subject_unauthorized(&current.definition, &user_id, "PUT").await
     {
         return MetaHttpResponse::forbidden("Unauthorized Access");
+    }
+    #[cfg(feature = "enterprise")]
+    if let Err(resp) = security::guard_siem(
+        org_id,
+        &user_id,
+        "POST",
+        security::marks_siem(req.alert.context_attributes.as_ref())
+            || current
+                .as_ref()
+                .is_some_and(|current| security::composite_marks_siem(&current.definition)),
+    )
+    .await
+    {
+        return resp;
     }
     #[cfg(feature = "enterprise")]
     let stored_owner = current
@@ -684,12 +710,15 @@ async fn composite_unauthorized_children(
     let Ok(references) = collect_references(&parsed) else {
         return None;
     };
+    let ids: Vec<&str> = references.iter().map(String::as_str).collect();
+    let hidden_siem = security::hidden_siem_among(org_id, user_id, &ids).await;
     let mut unauthorized = Vec::new();
     for id in references {
-        if !check_permissions(
-            &id, org_id, user_id, "alerts", "GET", None, false, true, false,
-        )
-        .await
+        if hidden_siem.contains(&id)
+            || !check_permissions(
+                &id, org_id, user_id, "alerts", "GET", None, false, true, false,
+            )
+            .await
         {
             unauthorized.push(id);
         }
@@ -772,6 +801,12 @@ async fn composite_detail_response(
     {
         return MetaHttpResponse::forbidden("Unauthorized Access");
     }
+    #[cfg(feature = "enterprise")]
+    if let Some(user_id) = _user_id
+        && let Err(resp) = security::guard_siem_composite(&definition, user_id, "GET").await
+    {
+        return resp;
+    }
     let locked_names = locked_target_names(
         &definition.org,
         &openobserve_core::alerts::composite::notification_alert(&definition).workflows,
@@ -826,6 +861,14 @@ async fn composite_detail_response(
         .await
         .unwrap_or_default();
 
+    #[cfg(feature = "enterprise")]
+    let hidden_siem = match _user_id {
+        Some(user_id) => {
+            let ids: Vec<&str> = child_ids.iter().map(String::as_str).collect();
+            security::hidden_siem_among(&definition.org, user_id, &ids).await
+        }
+        None => Default::default(),
+    };
     let mut children = Vec::with_capacity(composite.children.len());
     for child in composite.children {
         if !access.shows(&child.child_alert_id) {
@@ -834,18 +877,19 @@ async fn composite_detail_response(
         #[cfg(feature = "enterprise")]
         let child_authorized = match _user_id {
             Some(user_id) => {
-                check_permissions(
-                    &child.child_alert_id,
-                    &definition.org,
-                    user_id,
-                    "alerts",
-                    "GET",
-                    None,
-                    false,
-                    true,
-                    false,
-                )
-                .await
+                !hidden_siem.contains(&child.child_alert_id)
+                    && check_permissions(
+                        &child.child_alert_id,
+                        &definition.org,
+                        user_id,
+                        "alerts",
+                        "GET",
+                        None,
+                        false,
+                        true,
+                        false,
+                    )
+                    .await
             }
             None => false,
         };
@@ -1013,6 +1057,13 @@ fn stale_policy_name(value: i16) -> &'static str {
     }
 }
 
+/// An unreadable list sends nowhere, so it needs no person check.
+fn composite_destinations(
+    definition: &infra::table::entity::alert_composites::Model,
+) -> Vec<String> {
+    serde_json::from_value(definition.destinations.clone()).unwrap_or_default()
+}
+
 fn composite_error_response(
     error: openobserve_core::alerts::composite::CompositeServiceError,
 ) -> Response {
@@ -1132,7 +1183,7 @@ fn composite_field_error(
     request_body(content = inline(ValidateCompositeRequestBody), content_type = "application/json"),
     responses((status = 200, body = crate::models::alerts::responses::CompositeValidationResponse)),
     extensions(
-        ("x-o2-mcp" = json!({"enabled": true})),
+        ("x-o2-mcp" = json!({"enabled": true, "readOnlyHint": true})),
         ("x-o2-ratelimit" = json!({"module": "Alerts", "operation": "create"}))
     )
 )]
@@ -1167,19 +1218,25 @@ pub async fn validate_composite_alert(
     #[cfg(not(feature = "enterprise"))]
     let mut inaccessible = Vec::new();
     #[cfg(feature = "enterprise")]
+    let hidden_siem = {
+        let ids: Vec<&str> = references.iter().map(String::as_str).collect();
+        security::hidden_siem_among(&org_id, &user_email.user_id, &ids).await
+    };
+    #[cfg(feature = "enterprise")]
     for id in &references {
-        if !check_permissions(
-            id,
-            &org_id,
-            &user_email.user_id,
-            "alerts",
-            "GET",
-            None,
-            false,
-            true,
-            false,
-        )
-        .await
+        if hidden_siem.contains(id)
+            || !check_permissions(
+                id,
+                &org_id,
+                &user_email.user_id,
+                "alerts",
+                "GET",
+                None,
+                false,
+                true,
+                false,
+            )
+            .await
         {
             inaccessible.push(id.clone());
         }
@@ -1319,7 +1376,7 @@ pub async fn validate_composite_alert(
     ),
     responses((status = 200, body = crate::models::alerts::responses::CompositeReferencesResponse)),
     extensions(
-        ("x-o2-mcp" = json!({"enabled": true})),
+        ("x-o2-mcp" = json!({"enabled": true, "readOnlyHint": true})),
         ("x-o2-ratelimit" = json!({"module": "Alerts", "operation": "list"}))
     )
 )]
@@ -1337,6 +1394,13 @@ pub async fn get_composite_references(
         && composite_subject_unauthorized(&_composite.definition, &user_email.user_id, "GET").await
     {
         return MetaHttpResponse::forbidden("Unauthorized Access");
+    }
+    #[cfg(feature = "enterprise")]
+    if let Some(composite) = &subject
+        && let Err(resp) =
+            security::guard_siem_composite(&composite.definition, &user_email.user_id, "GET").await
+    {
+        return resp;
     }
     #[cfg(feature = "enterprise")]
     if subject.is_none() {
@@ -1377,20 +1441,26 @@ pub async fn get_composite_references(
             let mut hidden_reference_count = 0;
             #[cfg(not(feature = "enterprise"))]
             let hidden_reference_count = 0;
+            #[cfg(feature = "enterprise")]
+            let hidden_siem = {
+                let ids: Vec<&str> = parents.iter().map(|parent| parent.id.as_str()).collect();
+                security::hidden_siem_among(&org_id, &user_email.user_id, &ids).await
+            };
             for parent in parents {
                 #[cfg(feature = "enterprise")]
-                if !check_permissions(
-                    &parent.id,
-                    &org_id,
-                    &user_email.user_id,
-                    "alerts",
-                    "GET",
-                    Some(&parent.folder_id),
-                    false,
-                    true,
-                    false,
-                )
-                .await
+                if hidden_siem.contains(&parent.id)
+                    || !check_permissions(
+                        &parent.id,
+                        &org_id,
+                        &user_email.user_id,
+                        "alerts",
+                        "GET",
+                        Some(&parent.folder_id),
+                        false,
+                        true,
+                        false,
+                    )
+                    .await
                 {
                     hidden_reference_count += 1;
                     continue;
@@ -1439,7 +1509,7 @@ const COMPOSITE_TIMELINE_DEFAULT_WINDOW_MICROS: i64 = 14_400_000_000;
     ),
     extensions(
         ("x-o2-ratelimit" = json!({"module": "Alerts", "operation": "get"})),
-        ("x-o2-mcp" = json!({"description": "Composite alert per-child status timeline", "category": "alerts"}))
+        ("x-o2-mcp" = json!({"enabled": true, "readOnlyHint": true, "description": "Composite alert per-child status timeline", "category": "alerts"}))
     )
 )]
 pub async fn get_composite_timeline(
@@ -1458,6 +1528,12 @@ pub async fn get_composite_timeline(
     #[cfg(feature = "enterprise")]
     if composite_subject_unauthorized(&composite.definition, &user_email.user_id, "GET").await {
         return MetaHttpResponse::forbidden("Unauthorized Access");
+    }
+    #[cfg(feature = "enterprise")]
+    if let Err(resp) =
+        security::guard_siem_composite(&composite.definition, &user_email.user_id, "GET").await
+    {
+        return resp;
     }
 
     let to = query
@@ -2000,7 +2076,7 @@ pub async fn list_alert_group_transitions(
     ),
     extensions(
         ("x-o2-ratelimit" = json!({"module": "Alerts", "operation": "get"})),
-        ("x-o2-mcp" = json!({"description": "Get alert details by ID", "category": "alerts"}))
+        ("x-o2-mcp" = json!({"enabled": true, "readOnlyHint": true, "description": "Get alert details by ID", "category": "alerts"}))
     )
 )]
 pub async fn get_alert(
@@ -2101,7 +2177,7 @@ pub async fn get_alert(
     ),
     extensions(
         ("x-o2-ratelimit" = json!({"module": "Alerts", "operation": "get"})),
-        ("x-o2-mcp" = json!({"description": "Export alert as JSON", "category": "alerts"}))
+        ("x-o2-mcp" = json!({"enabled": true, "readOnlyHint": true, "description": "Export alert as JSON", "category": "alerts"}))
     )
 )]
 pub async fn export_alert(
@@ -2200,7 +2276,7 @@ pub async fn export_alert(
     ),
     extensions(
         ("x-o2-ratelimit" = json!({"module": "Alerts", "operation": "create"})),
-        ("x-o2-mcp" = json!({"enabled": true}))
+        ("x-o2-mcp" = json!({"enabled": true, "readOnlyHint": false}))
     )
 )]
 pub async fn clone_alert(
@@ -2326,6 +2402,15 @@ pub async fn clone_alert(
                     .await
                     {
                         return MetaHttpResponse::forbidden("Unauthorized Access");
+                    }
+                    if let Err(resp) = security::guard_siem_composite(
+                        &_composite.definition,
+                        &user_email.user_id,
+                        "POST",
+                    )
+                    .await
+                    {
+                        return resp;
                     }
                     if !check_folder_write_permissions(
                         &org_id,
@@ -2473,7 +2558,7 @@ pub async fn clone_alert(
     ),
     extensions(
         ("x-o2-ratelimit" = json!({"module": "Alerts", "operation": "update"})),
-        ("x-o2-mcp" = json!({"description": "Update an existing alert", "category": "alerts"}))
+        ("x-o2-mcp" = json!({"enabled": true, "readOnlyHint": false, "description": "Update an existing alert", "category": "alerts"}))
     )
 )]
 pub async fn update_alert(
@@ -2707,7 +2792,7 @@ async fn build_and_run_anomaly_update(
     ),
     extensions(
         ("x-o2-ratelimit" = json!({"module": "Alerts", "operation": "delete"})),
-        ("x-o2-mcp" = json!({"description": "Delete an alert by ID", "category": "alerts", "requires_confirmation": true}))
+        ("x-o2-mcp" = json!({"enabled": true, "readOnlyHint": false, "description": "Delete an alert by ID", "category": "alerts", "requires_confirmation": true}))
     )
 )]
 pub async fn delete_alert(
@@ -2722,11 +2807,11 @@ pub async fn delete_alert(
         }
     };
     #[cfg(feature = "enterprise")]
-    if let Err(resp) = security::guard_siem(
+    if let Err(resp) = security::guard_siem_ids(
         &org_id,
         &user_email.user_id,
         "DELETE",
-        security::is_siem_alert(&org_id, &alert_id_str).await,
+        [alert_id_str.as_str()],
     )
     .await
     {
@@ -2826,23 +2911,29 @@ async fn readable_parent_snapshot(
     let mut hidden = 0;
     #[cfg(not(feature = "enterprise"))]
     let hidden = 0;
+    #[cfg(feature = "enterprise")]
+    let hidden_siem = {
+        let ids: Vec<&str> = parents.iter().map(|(id, ..)| id.as_str()).collect();
+        security::hidden_siem_among(org_id, user_id, &ids).await
+    };
     for (alert_id, name, folder_id) in parents {
         if !readable.contains(&alert_id) {
             continue;
         }
         #[cfg(feature = "enterprise")]
-        if !check_permissions(
-            &alert_id,
-            org_id,
-            user_id,
-            "alerts",
-            "GET",
-            Some(&folder_id),
-            false,
-            true,
-            false,
-        )
-        .await
+        if hidden_siem.contains(&alert_id)
+            || !check_permissions(
+                &alert_id,
+                org_id,
+                user_id,
+                "alerts",
+                "GET",
+                Some(&folder_id),
+                false,
+                true,
+                false,
+            )
+            .await
         {
             hidden += 1;
             continue;
@@ -3087,7 +3178,7 @@ pub struct AlertTagCount {
         (status = 403, description = "Forbidden", content_type = "application/json"),
     ),
     extensions(
-        ("x-o2-mcp" = json!({"enabled": true})),
+        ("x-o2-mcp" = json!({"enabled": true, "readOnlyHint": true})),
         ("x-o2-ratelimit" = json!({"module": "Alerts", "operation": "list"}))
     )
 )]
@@ -3114,6 +3205,15 @@ pub async fn list_alert_tags(
     if let Some(folder) = query.folder.clone() {
         params = params.in_folder(&folder);
     }
+    #[cfg(feature = "enterprise")]
+    {
+        params = params.without_alert_ids(
+            security::hidden_siem_alert_ids(&org_id, &user_email.user_id)
+                .await
+                .into_iter()
+                .collect(),
+        );
+    }
     let client = get_orm_client_ro().await;
     let visible_ids: Vec<String> = match alert::list_v2(client, user_id, params).await {
         Ok(list) => list
@@ -3136,6 +3236,9 @@ pub async fn list_alert_tags(
 
     let mut composite_counts = std::collections::BTreeMap::<String, u64>::new();
     if let Ok(composites) = infra::table::alert_composites::list_by_org(client, &org_id).await {
+        #[cfg(feature = "enterprise")]
+        let composites =
+            security::visible_composites(&org_id, &user_email.user_id, composites).await;
         for composite in composites.into_iter().filter(|composite| {
             query
                 .folder
@@ -3209,9 +3312,11 @@ pub async fn list_alert_tags(
     extensions(
         ("x-o2-ratelimit" = json!({"module": "Alerts", "operation": "list"})),
         ("x-o2-mcp" = json!({
+            "enabled": true,
+            "readOnlyHint": true,
             "description": "List all alerts",
             "category": "alerts",
-            "summary_fields": ["name", "stream_name", "stream_type", "enabled", "is_real_time", "folder_id", "folder_name"]
+            "summary_fields": ["alert_id", "name", "stream_name", "stream_type", "enabled", "is_real_time", "folder_id", "folder_name"]
         }))
     )
 )]
@@ -3331,6 +3436,9 @@ pub async fn list_alerts(
         Vec::new()
     };
     readable.retain(&mut composite_definitions, |definition| &definition.id);
+    #[cfg(feature = "enterprise")]
+    let composite_definitions =
+        security::visible_composites(&org_id, &user_email.user_id, composite_definitions).await;
 
     // Only force a full fetch when an extra kind is actually being merged in.
     // A single-kind list keeps SQL LIMIT/OFFSET so we don't fetch and sort
@@ -3544,7 +3652,7 @@ pub async fn list_alerts(
     // over the page that is actually being returned — not per alert.
     let mut list = list;
     let status_unavailable = enrich_with_run_state(&org_id, &mut list).await;
-    enrich_with_composite_metadata(&org_id, &visibility, &readable, &mut list).await;
+    enrich_with_composite_metadata(&org_id, user_id, &visibility, &readable, &mut list).await;
     crate::models::alerts::responses::fill_active_downtimes(&org_id, &mut list).await;
     crate::models::alerts::responses::fill_active_leases(&org_id, &mut list).await;
 
@@ -3646,6 +3754,7 @@ pub(crate) fn visible_alert(
 
 async fn enrich_with_composite_metadata(
     org_id: &str,
+    _user_id: Option<&str>,
     visibility: &AlertVisibility,
     readable: &crate::rbac::Readable,
     list: &mut [ListAlertsResponseBodyItem],
@@ -3721,6 +3830,27 @@ async fn enrich_with_composite_metadata(
         operand_ids.dedup();
     }
 
+    #[cfg(feature = "enterprise")]
+    let hidden_siem = match _user_id {
+        Some(user_id) => {
+            let ids: Vec<&str> = operand_ids
+                .iter()
+                .map(String::as_str)
+                .chain(parents_for_alerts.values().flatten().map(|p| p.id.as_str()))
+                .chain(
+                    parents_for_composites
+                        .values()
+                        .flatten()
+                        .map(|p| p.id.as_str()),
+                )
+                .collect();
+            security::hidden_siem_among(org_id, user_id, &ids).await
+        }
+        None => Default::default(),
+    };
+    #[cfg(not(feature = "enterprise"))]
+    let hidden_siem = std::collections::HashSet::<String>::new();
+
     let mut visible_child_names: hashbrown::HashMap<String, String> = hashbrown::HashMap::new();
     if !operand_ids.is_empty() {
         let operands = infra::table::alert_composites::resolve_many(db, org_id, &operand_ids)
@@ -3739,7 +3869,7 @@ async fn enrich_with_composite_metadata(
             // Same gate as the reference counts above: a child the caller
             // cannot read is left out, which drops the whole summary for any
             // composite that mentions it.
-            if visible_alert(visibility, &id, &folder_id, &name) {
+            if !hidden_siem.contains(&id) && visible_alert(visibility, &id, &folder_id, &name) {
                 visible_child_names.insert(id, name);
             }
         }
@@ -3770,7 +3900,13 @@ async fn enrich_with_composite_metadata(
                 parents
                     .iter()
                     .filter(|parent| {
-                        visible_alert(visibility, &parent.id, &parent.folder_id, &parent.name)
+                        !hidden_siem.contains(&parent.id)
+                            && visible_alert(
+                                visibility,
+                                &parent.id,
+                                &parent.folder_id,
+                                &parent.name,
+                            )
                     })
                     .count()
             })
@@ -4034,7 +4170,7 @@ async fn enrich_with_incidents(
     ),
     extensions(
         ("x-o2-ratelimit" = json!({"module": "Alerts", "operation": "update"})),
-        ("x-o2-mcp" = json!({"description": "Enable or disable an alert", "category": "alerts"}))
+        ("x-o2-mcp" = json!({"enabled": true, "readOnlyHint": false, "description": "Enable or disable an alert", "category": "alerts"}))
     )
 )]
 pub async fn enable_alert(
@@ -4050,11 +4186,11 @@ pub async fn enable_alert(
     };
     let should_enable = query.value;
     #[cfg(feature = "enterprise")]
-    if let Err(resp) = security::guard_siem(
+    if let Err(resp) = security::guard_siem_ids(
         &org_id,
         &user_email.user_id,
         "POST",
-        security::is_siem_alert(&org_id, &alert_id.to_string()).await,
+        [alert_id.to_string().as_str()],
     )
     .await
     {
@@ -4345,12 +4481,12 @@ pub async fn enable_alert_bulk(
     ),
     extensions(
         ("x-o2-ratelimit" = json!({"module": "Alerts", "operation": "update"})),
-        ("x-o2-mcp" = json!({"description": "Manually trigger an alert", "category": "alerts"}))
+        ("x-o2-mcp" = json!({"enabled": true, "readOnlyHint": false, "description": "Manually trigger an alert", "category": "alerts"}))
     )
 )]
 pub async fn trigger_alert(
     Path((org_id, alert_id)): Path<(String, String)>,
-    #[cfg(feature = "enterprise")] Headers(user_email): Headers<UserEmail>,
+    Headers(user_email): Headers<UserEmail>,
 ) -> Response {
     let alert_id = match Ksuid::from_str(&alert_id) {
         Ok(id) => id,
@@ -4359,11 +4495,11 @@ pub async fn trigger_alert(
         }
     };
     #[cfg(feature = "enterprise")]
-    if let Err(resp) = security::guard_siem(
+    if let Err(resp) = security::guard_siem_ids(
         &org_id,
         &user_email.user_id,
         "POST",
-        security::is_siem_alert(&org_id, &alert_id.to_string()).await,
+        [alert_id.to_string().as_str()],
     )
     .await
     {
@@ -4380,7 +4516,22 @@ pub async fn trigger_alert(
         return resp;
     }
     let client = get_orm_client_ro().await;
-    match alert::trigger_by_id(client, &org_id, alert_id).await {
+    match alert::get_by_id(client, &org_id, alert_id).await {
+        Ok((_, alert)) => {
+            if let Err(refusal) = openobserve_core::alerts::destinations::authorize_human_sends(
+                &org_id,
+                &user_email.user_id,
+                &alert.destinations,
+            )
+            .await
+            {
+                return openobserve_core::http::secret_refusal_response(&refusal);
+            }
+        }
+        Err(AlertError::AlertNotFound) => {}
+        Err(error) => return error.into(),
+    }
+    match alert::trigger_by_id(client, &org_id, alert_id, &user_email.user_id).await {
         Ok(triggered) => match triggered.warning() {
             Some(warning) => MetaHttpResponse::json(serde_json::json!({
                 "code": 200,
@@ -4390,21 +4541,27 @@ pub async fn trigger_alert(
             None => MetaHttpResponse::ok(triggered.response_message()),
         },
         Err(AlertError::AlertNotFound) => {
-            if let Some(_composite) =
+            if let Some(composite) =
                 openobserve_core::alerts::composite::get_composite(&org_id, &alert_id.to_string())
                     .await
                     .ok()
                     .flatten()
             {
                 #[cfg(feature = "enterprise")]
-                if composite_subject_unauthorized(
-                    &_composite.definition,
+                if composite_subject_unauthorized(&composite.definition, &user_email.user_id, "PUT")
+                    .await
+                {
+                    return MetaHttpResponse::forbidden("Unauthorized Access");
+                }
+                // The evaluation this schedules sends as the system, so the person is checked now.
+                if let Err(refusal) = openobserve_core::alerts::destinations::authorize_human_sends(
+                    &org_id,
                     &user_email.user_id,
-                    "PUT",
+                    &composite_destinations(&composite.definition),
                 )
                 .await
                 {
-                    return MetaHttpResponse::forbidden("Unauthorized Access");
+                    return openobserve_core::http::secret_refusal_response(&refusal);
                 }
                 return match openobserve_core::alerts::composite::trigger_composite(
                     &org_id,
@@ -4423,6 +4580,15 @@ pub async fn trigger_alert(
             #[cfg(feature = "enterprise")]
             {
                 if let Some(resp) = crate::request::anomaly_detection::disabled_response() {
+                    return resp;
+                }
+                if let Some(resp) = crate::request::anomaly_detection::run_now_secret_refusal(
+                    &org_id,
+                    &alert_id.to_string(),
+                    &user_email.user_id,
+                )
+                .await
+                {
                     return resp;
                 }
                 // Fall back to anomaly detection — trigger a detection run
@@ -4473,7 +4639,7 @@ pub async fn trigger_alert(
     ),
     extensions(
         ("x-o2-ratelimit" = json!({"module": "Alerts", "operation": "update"})),
-        ("x-o2-mcp" = json!({"enabled": true}))
+        ("x-o2-mcp" = json!({"enabled": true, "readOnlyHint": false}))
     )
 )]
 pub async fn retrain_alert(
@@ -4561,7 +4727,7 @@ async fn retrain_anomaly_alert(org_id: &str, alert_id: String, user_id: &str) ->
     ),
     extensions(
         ("x-o2-ratelimit" = json!({"module": "Alerts", "operation": "update"})),
-        ("x-o2-mcp" = json!({"description": "Move alerts to another folder", "category": "alerts"}))
+        ("x-o2-mcp" = json!({"enabled": true, "readOnlyHint": false, "description": "Move alerts to another folder", "category": "alerts"}))
     )
 )]
 pub async fn move_alerts(
@@ -4767,7 +4933,7 @@ async fn check_anomaly_move(org_id: &str, user_id: &str, id: &str) -> Result<(),
     ),
     extensions(
         ("x-o2-ratelimit" = json!({"module": "Alerts", "operation": "create"})),
-        ("x-o2-mcp" = json!({"description": "Generate SQL from natural language", "category": "alerts"}))
+        ("x-o2-mcp" = json!({"enabled": true, "readOnlyHint": true, "description": "Generate SQL from natural language", "category": "alerts"}))
     )
 )]
 pub async fn generate_sql(
@@ -4937,6 +5103,20 @@ mod tests {
         save_warnings, visible_alert,
     };
 
+    #[test]
+    fn a_composite_trigger_checks_the_destinations_it_lists() {
+        let mut definition = infra::table::entity::alert_composites::Model {
+            destinations: serde_json::json!(["slack", "pager"]),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::composite_destinations(&definition),
+            ["slack", "pager"]
+        );
+        definition.destinations = serde_json::json!({"not": "a list"});
+        assert!(super::composite_destinations(&definition).is_empty());
+    }
+
     #[cfg(not(feature = "enterprise"))]
     #[tokio::test]
     async fn oss_retrain_alert_answers_403_before_parsing_the_id() {
@@ -5023,7 +5203,7 @@ mod tests {
         use infra::table::alert_incidents::{add_alert_to_incident, create, mark_security_case};
 
         crate::request::security::tests::meta_store().await;
-        let org = format!("convert_{}", config::ider::uuid());
+        let org = format!("convert_{}", config::ider::ksuid());
         let mut item = row("a1", serde_json::json!({}));
         let id = item.alert_id.to_string();
         let mut alert = Alert::default();
@@ -5743,7 +5923,7 @@ mod tests {
         use super::super::*;
 
         fn user() -> String {
-            format!("{}@example.com", config::ider::uuid())
+            format!("{}@example.com", config::ider::ksuid())
         }
 
         fn logs(org: &str, name: &str) -> TypedStream {
