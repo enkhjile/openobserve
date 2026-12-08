@@ -13,10 +13,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+
+/// What one hash-table entry and its string header cost beyond the string's own bytes.
+const ENTRY_BYTES: usize = 2 * std::mem::size_of::<String>();
 
 /// The string forms of `config::meta::stream::StreamType`, which this crate cannot depend on.
 pub const STREAM_TYPES: [&str; 9] = [
@@ -135,6 +138,22 @@ pub struct DestinationApproval {
     pub sources: Vec<Resource>,
 }
 
+impl DestinationApproval {
+    fn estimated_bytes(&self) -> usize {
+        let strings = [
+            &self.destination_id,
+            &self.destination_name,
+            &self.target_fingerprint,
+        ];
+        let sources: usize = self
+            .sources
+            .iter()
+            .map(|source| ENTRY_BYTES + source.stream_type.len() + source.name.len())
+            .sum();
+        ENTRY_BYTES + strings.iter().map(|s| s.len()).sum::<usize>() + sources
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyDocument {
@@ -217,6 +236,7 @@ impl PolicyDocument {
 pub struct Engine {
     organization: String,
     subjects: HashMap<String, Permissions>,
+    destination_approvals: Vec<DestinationApproval>,
 }
 
 impl Engine {
@@ -232,6 +252,7 @@ impl Engine {
         Ok(Self {
             organization: document.organization.clone(),
             subjects,
+            destination_approvals: document.destination_approvals.clone(),
         })
     }
 
@@ -248,6 +269,49 @@ impl Engine {
                 .subjects
                 .get(subject)
                 .is_some_and(|permissions| permissions.allows(action, resource)))
+    }
+
+    /// The `kind` names `subject` may read; `None` when it may read every object of the kind.
+    pub fn readable_names(
+        &self,
+        subject: &str,
+        organization: &str,
+        kind: ResourceKind,
+    ) -> Result<Option<BTreeSet<String>>> {
+        // A stream name is ambiguous without its type, and the organization has no named objects.
+        ensure!(
+            !matches!(kind, ResourceKind::Organization | ResourceKind::Stream),
+            "resource kind has no listable names"
+        );
+        match self.subjects.get(subject) {
+            Some(permissions) if organization == self.organization => {
+                Ok(permissions.readable_names(kind))
+            }
+            _ => Ok(Some(BTreeSet::new())),
+        }
+    }
+
+    /// The policy's delivery approvals, kept so a delivery check needs no policy decode.
+    pub fn destination_approvals(&self) -> &[DestinationApproval] {
+        &self.destination_approvals
+    }
+
+    /// Heap bytes of the compiled index: every string it holds plus a per-entry estimate.
+    pub fn estimated_bytes(&self) -> usize {
+        let approvals: usize = self
+            .destination_approvals
+            .iter()
+            .map(DestinationApproval::estimated_bytes)
+            .sum();
+        approvals
+            + self.organization.len()
+            + self
+                .subjects
+                .iter()
+                .map(|(subject, permissions)| {
+                    ENTRY_BYTES + subject.len() + permissions.estimated_bytes()
+                })
+                .sum::<usize>()
     }
 }
 
@@ -289,6 +353,35 @@ impl Permissions {
                     names.contains(resource.name.as_str()) || names.contains("*")
                 })
             })
+    }
+
+    /// The names [`Self::allows`] reads for a non-stream `kind`, whose stream type is empty.
+    fn readable_names(&self, kind: ResourceKind) -> Option<BTreeSet<String>> {
+        if self.everything {
+            return None;
+        }
+        let mut readable = BTreeSet::new();
+        let Some(scopes) = self.scopes.get(&(kind, Action::Read)) else {
+            return Some(readable);
+        };
+        for names in ["", "*"].iter().filter_map(|t| scopes.get(*t)) {
+            if names.contains("*") {
+                return None;
+            }
+            readable.extend(names.iter().cloned());
+        }
+        Some(readable)
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        let names = |names: &HashSet<String>| -> usize {
+            names.iter().map(|name| ENTRY_BYTES + name.len()).sum()
+        };
+        self.scopes
+            .values()
+            .flat_map(HashMap::iter)
+            .map(|(stream_type, set)| 2 * ENTRY_BYTES + stream_type.len() + names(set))
+            .sum()
     }
 }
 
@@ -514,6 +607,94 @@ mod tests {
             }
         }
         assert!(allowed > 1000, "too few allowed cases: {allowed}");
+    }
+
+    /// The grant scan `readable_names` replaced: a wildcard read, else each granted name.
+    fn scanned_names(
+        engine: &Engine,
+        document: &PolicyDocument,
+        subject: &str,
+        organization: &str,
+        kind: ResourceKind,
+    ) -> Result<Option<BTreeSet<String>>> {
+        let wildcard = Resource::new(kind, "*");
+        if engine.authorize(subject, organization, Action::Read, &wildcard)? {
+            return Ok(None);
+        }
+        let mut names = BTreeSet::new();
+        for resource in document
+            .grants
+            .iter()
+            .filter(|grant| grant.subject == subject)
+            .flat_map(|grant| &grant.resources)
+            .filter(|resource| resource.kind == kind)
+        {
+            if engine.authorize(subject, organization, Action::Read, resource)? {
+                names.insert(resource.name.clone());
+            }
+        }
+        Ok(Some(names))
+    }
+
+    #[test]
+    fn readable_names_match_the_grant_scan() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let (mut documents, mut restricted, mut unrestricted) = (0, 0, 0);
+        while documents < 400 {
+            let document = random_document(&mut rng);
+            let Ok(engine) = Engine::new(&document) else {
+                continue;
+            };
+            documents += 1;
+            for subject in SUBJECTS.into_iter().chain(["uuid-unknown"]) {
+                for organization in ["a", "b"] {
+                    for kind in KINDS {
+                        let expected =
+                            scanned_names(&engine, &document, subject, organization, kind);
+                        let names = engine.readable_names(subject, organization, kind);
+                        let context = format!("{subject} {organization} {kind:?} {document:?}");
+                        match (expected, names) {
+                            (Ok(expected), Ok(names)) => assert_eq!(names, expected, "{context}"),
+                            (Err(_), Err(_)) => {}
+                            (expected, names) => panic!("{expected:?} != {names:?}: {context}"),
+                        }
+                    }
+                }
+            }
+            for kind in &KINDS[2..] {
+                match engine.readable_names("uuid-alice", "a", *kind).unwrap() {
+                    Some(names) if !names.is_empty() => restricted += 1,
+                    Some(_) => {}
+                    None => unrestricted += 1,
+                }
+            }
+        }
+        assert!(
+            restricted > 50 && unrestricted > 50,
+            "{restricted} {unrestricted}"
+        );
+    }
+
+    #[test]
+    fn estimated_bytes_grow_with_the_compiled_strings() {
+        let mut document = PolicyDocument {
+            schema_version: 1,
+            version: 1,
+            organization: "a".into(),
+            grants: vec![Grant {
+                subject: "uuid-alice".into(),
+                role: Role::Viewer,
+                resources: vec![Resource::new(ResourceKind::Dashboard, "d")],
+            }],
+            destination_approvals: vec![],
+        };
+        let small = Engine::new(&document).unwrap().estimated_bytes();
+        document.grants[0].resources[0].name = "d".repeat(1000);
+        let large = Engine::new(&document).unwrap().estimated_bytes();
+        assert!(
+            small > "uuid-alice".len() && large >= small + 999,
+            "{small} {large}"
+        );
     }
 
     #[test]

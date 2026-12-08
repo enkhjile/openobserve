@@ -20,20 +20,24 @@ mod folders;
 pub mod grpc;
 mod pipelines;
 mod tokens;
+
+use std::sync::{Arc, LazyLock};
+
 use anyhow::{Context, Result, ensure};
+pub use cache::used_bytes as policy_cache_used_bytes;
 pub use destinations::{
     DestinationApprovalRequest, authorize_alert_destinations, authorized_alert_destination,
     authorized_alert_destination_with_template, available_alert_destinations,
     replace_destination_approvals, validate_report_renderer,
 };
 pub use folders::{authorize_folder_move, visible_folders};
-use openobserve_rbac::Engine;
 pub use openobserve_rbac::{
-    Action, DestinationApproval, Grant, PolicyDocument, Resource, ResourceKind, Role, STREAM_TYPES,
+    Action, DestinationApproval, Engine, Grant, PolicyDocument, Resource, ResourceKind, Role,
+    STREAM_TYPES,
 };
 pub use pipelines::authorize_pipeline_permissions;
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, FromQueryResult, QueryFilter, Statement};
-pub use tokens::{allowed_ingestion_token_resources, ingestion_token_subjects};
+pub use tokens::ingestion_token_subjects;
 
 use crate::{
     db,
@@ -45,6 +49,27 @@ use crate::{
 
 /// Every RBAC refusal a client sees, whichever check failed.
 pub const DENIED_MESSAGE: &str = "Access denied by organization RBAC policy";
+
+/// The stored policy text of the organization whose placeholder the caller appends.
+const POLICY_VALUE: &str =
+    "SELECT value FROM meta WHERE module = 'rbac' AND key2 = 'policy' AND start_dt = 0 AND key1 = ";
+
+/// A user subject, its membership and the policy text in one read. `$1` is a resolved ID; else
+/// `$2`/`$3` is the email and its lowercase, resolved as `users::get_id_by_email_with` does.
+static SUBJECT_POLICY_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT users.id, (users.is_root = true OR EXISTS (SELECT 1 FROM org_users WHERE org_users.email = users.email AND org_users.org_id = $4)) AS member, ({POLICY_VALUE}$4) AS policy FROM users WHERE users.id = COALESCE($1, (SELECT id FROM users WHERE email IN ($2, $3) ORDER BY CASE WHEN email = $2 THEN 0 ELSE 1 END LIMIT 1), (SELECT id FROM users WHERE LOWER(email) = $3 LIMIT 1))"
+    )
+});
+
+/// Who a decision is for.
+#[derive(Clone, Copy, Debug)]
+pub enum Subject<'a> {
+    /// A verified user's email, resolved in the same statement that reads the policy.
+    Email(&'a str),
+    /// A stable policy subject: a user ID or an `org-token:` subject.
+    Id(&'a str),
+}
 
 pub fn enabled() -> bool {
     config::get_config().common.rbac_enabled
@@ -165,11 +190,8 @@ pub async fn authorize_user(
     action: Action,
     resource: Resource,
 ) -> Result<()> {
-    if !enabled() {
-        return Ok(());
-    }
-    let subject = user_subject(email).await?;
-    authorize_subject(&subject, organization, action, resource).await
+    authorize_all(Subject::Email(email), organization, &[action], &[resource]).await?;
+    Ok(())
 }
 
 pub async fn authorize_subject(
@@ -178,27 +200,44 @@ pub async fn authorize_subject(
     action: Action,
     resource: Resource,
 ) -> Result<()> {
-    authorize_subject_all(subject, organization, &[action], &[resource]).await
+    authorize_all(Subject::Id(subject), organization, &[action], &[resource]).await?;
+    Ok(())
 }
 
-/// Fails unless `subject` may take every action on every resource, from one policy read.
-pub async fn authorize_subject_all(
+/// Fails unless `subject` may take every action on every resource, from one primary read.
+/// Returns the subject ID it resolved to; `None` while RBAC is off, which allows everything.
+pub async fn authorize_all(
+    subject: Subject<'_>,
+    organization: &str,
+    actions: &[Action],
+    resources: &[Resource],
+) -> Result<Option<String>> {
+    if !enabled() {
+        return Ok(None);
+    }
+    let (subject, engine) = policy_for(subject, organization).await?;
+    permits_all(&engine, &subject, organization, actions, resources)?;
+    Ok(Some(subject))
+}
+
+/// The subject ID `subject` resolves to and the organization's compiled policy, after the
+/// membership check; one primary read, so revocation applies to the next decision.
+pub async fn policy_for(subject: Subject<'_>, organization: &str) -> Result<(String, Arc<Engine>)> {
+    policy_for_on(db::get_orm_client_rw().await, subject, organization).await
+}
+
+/// Fails unless `engine` lets `subject` take every action on every resource.
+pub fn permits_all(
+    engine: &Engine,
     subject: &str,
     organization: &str,
     actions: &[Action],
     resources: &[Resource],
 ) -> Result<()> {
-    if !enabled() {
-        return Ok(());
-    }
+    ensure!(!resources.is_empty(), "RBAC access denied");
+    let allowed = decide(engine, subject, organization, actions, resources)?;
     ensure!(
-        !actions.is_empty() && !resources.is_empty(),
-        "RBAC access denied"
-    );
-    let allowed =
-        allowed_subject_resource_actions(subject, organization, actions, resources).await?;
-    ensure!(
-        allowed.len() == resources.len() && allowed.into_iter().all(|allowed| allowed),
+        allowed.into_iter().all(|allowed| allowed),
         "RBAC access denied"
     );
     Ok(())
@@ -218,51 +257,8 @@ pub async fn readable_object_ids(
     if !enabled() {
         return Ok(None);
     }
-    readable_subject_object_ids(&user_subject(email).await?, organization, kind).await
-}
-
-/// [`readable_object_ids`] for an already resolved policy subject.
-pub async fn readable_subject_object_ids(
-    subject: &str,
-    organization: &str,
-    kind: ResourceKind,
-) -> Result<Option<std::collections::BTreeSet<String>>> {
-    if !enabled() {
-        return Ok(None);
-    }
-    validate_subject(subject, organization).await?;
-    let document = read_policy(organization).await?;
-    let engine = cache::engine(&document)?;
-    if engine.authorize(
-        subject,
-        organization,
-        Action::Read,
-        &Resource::new(kind, "*"),
-    )? {
-        return Ok(None);
-    }
-    let mut ids = std::collections::BTreeSet::new();
-    for resource in document
-        .grants
-        .iter()
-        .filter(|grant| grant.subject == subject)
-        .flat_map(|grant| &grant.resources)
-        .filter(|resource| resource.kind == kind)
-    {
-        if engine.authorize(subject, organization, Action::Read, resource)? {
-            ids.insert(resource.name.clone());
-        }
-    }
-    Ok(Some(ids))
-}
-
-pub async fn allowed_resources(
-    email: &str,
-    organization: &str,
-    action: Action,
-    resources: &[Resource],
-) -> Result<Vec<bool>> {
-    allowed_resource_actions(email, organization, &[action], resources).await
+    let (subject, engine) = policy_for(Subject::Email(email), organization).await?;
+    engine.readable_names(&subject, organization, kind)
 }
 
 /// Keeps the `items` whose resource `email` may `action`; with RBAC disabled, all of them.
@@ -277,54 +273,13 @@ pub async fn retain_allowed<T>(
         return Ok(items);
     }
     let resources: Vec<_> = items.iter().map(resource).collect();
-    let allowed = allowed_resources(email, organization, action, &resources).await?;
-    ensure!(allowed.len() == items.len(), "RBAC decision count mismatch");
+    let (subject, engine) = policy_for(Subject::Email(email), organization).await?;
+    let allowed = decide(&engine, &subject, organization, &[action], &resources)?;
     Ok(items
         .into_iter()
         .zip(allowed)
         .filter_map(|(item, allowed)| allowed.then_some(item))
         .collect())
-}
-
-pub async fn allowed_resource_actions(
-    email: &str,
-    organization: &str,
-    actions: &[Action],
-    resources: &[Resource],
-) -> Result<Vec<bool>> {
-    if !enabled() {
-        return Ok(vec![true; resources.len()]);
-    }
-    let subject = user_subject(email).await?;
-    allowed_subject_resource_actions(&subject, organization, actions, resources).await
-}
-
-pub async fn allowed_subject_resource_actions(
-    subject: &str,
-    organization: &str,
-    actions: &[Action],
-    resources: &[Resource],
-) -> Result<Vec<bool>> {
-    if !enabled() {
-        return Ok(vec![true; resources.len()]);
-    }
-    allowed_subject_resource_actions_on(
-        db::get_orm_client_rw().await,
-        subject,
-        organization,
-        actions,
-        resources,
-    )
-    .await
-}
-
-pub async fn allowed_subject_resources(
-    subject: &str,
-    organization: &str,
-    action: Action,
-    resources: &[Resource],
-) -> Result<Vec<bool>> {
-    allowed_subject_resource_actions(subject, organization, &[action], resources).await
 }
 
 pub async fn read_policy(organization: &str) -> Result<PolicyDocument> {
@@ -379,63 +334,89 @@ async fn visible_organizations_on<C: ConnectionTrait>(
     Ok(visible)
 }
 
+/// Membership of `subject` alone, through the same statement a decision uses.
 async fn validate_subject_on<C: ConnectionTrait>(
     client: &C,
     subject: &str,
     organization: &str,
 ) -> Result<()> {
-    if let Some(id) = openobserve_rbac::token_subject_id(subject)? {
-        return tokens::validate_token_on(client, id, organization).await;
-    }
-    // Root bootstrap may precede org membership; it still needs explicit policy grants.
-    let row = client.query_one(Statement::from_sql_and_values(
-        client.get_database_backend(),
-        "SELECT users.id FROM users WHERE users.id = $1 AND (users.is_root = true OR EXISTS (SELECT 1 FROM org_users WHERE org_users.email = users.email AND org_users.org_id = $2))",
-        [subject.into(), organization.into()],
-    )).await?;
-    ensure!(row.is_some(), "RBAC organization membership denied");
+    subject_policy_on(client, Subject::Id(subject), organization).await?;
     Ok(())
 }
 
-async fn allowed_subject_resource_actions_on<C: ConnectionTrait>(
+async fn policy_for_on<C: ConnectionTrait>(
     client: &C,
-    subject: &str,
+    subject: Subject<'_>,
     organization: &str,
-    actions: &[Action],
-    resources: &[Resource],
-) -> Result<Vec<bool>> {
-    ensure!(!actions.is_empty(), "RBAC decision needs an action");
-    validate_subject_on(client, subject, organization).await?;
-    let document = read_policy_on(client, organization).await?;
-    let engine = cache::engine(&document)?;
-    resources
-        .iter()
-        .map(|resource| {
-            for action in actions {
-                if !engine.authorize(subject, organization, *action, resource)? {
-                    return Ok(false);
-                }
+) -> Result<(String, Arc<Engine>)> {
+    let (subject, raw) = subject_policy_on(client, subject, organization).await?;
+    let raw = raw.context("RBAC policy has not been initialized")?;
+    let engine = cache::engine(organization, &raw)?;
+    Ok((subject, engine))
+}
+
+/// One primary-store statement resolves the subject, checks its membership and reads the policy
+/// text. Root bootstrap may precede org membership; it still needs explicit policy grants.
+async fn subject_policy_on<C: ConnectionTrait>(
+    client: &C,
+    subject: Subject<'_>,
+    organization: &str,
+) -> Result<(String, Option<String>)> {
+    validate_organization(organization)?;
+    let (id, email) = match subject {
+        Subject::Id(id) => {
+            if let Some(token) = openobserve_rbac::token_subject_id(id)? {
+                let policy = tokens::token_policy_on(client, token, organization).await?;
+                return Ok((id.to_owned(), policy));
             }
-            Ok(true)
-        })
-        .collect()
+            (Some(id), None)
+        }
+        Subject::Email(email) => (None, Some(email)),
+    };
+    let lowered = email.map(str::to_lowercase);
+    let row = client
+        .query_one(Statement::from_sql_and_values(
+            client.get_database_backend(),
+            SUBJECT_POLICY_SQL.as_str(),
+            [id.into(), email.into(), lowered.into(), organization.into()],
+        ))
+        .await?;
+    let Some(row) = row else {
+        match subject {
+            Subject::Email(_) => anyhow::bail!("RBAC identity does not exist"),
+            Subject::Id(_) => anyhow::bail!("RBAC organization membership denied"),
+        }
+    };
+    let resolved: String = row.try_get("", "id")?;
+    // A user ID never takes the token path, which only a token subject may use.
+    ensure!(
+        openobserve_rbac::token_subject_id(&resolved)?.is_none(),
+        "RBAC organization membership denied"
+    );
+    let member: bool = row.try_get("", "member")?;
+    ensure!(member, "RBAC organization membership denied");
+    Ok((resolved, row.try_get("", "policy")?))
 }
 
 async fn read_policy_on<C: ConnectionTrait>(
     client: &C,
     organization: &str,
 ) -> Result<PolicyDocument> {
+    let value = read_policy_text_on(client, organization).await?;
+    decode_policy(value.as_bytes(), organization)
+}
+
+async fn read_policy_text_on<C: ConnectionTrait>(client: &C, organization: &str) -> Result<String> {
     validate_organization(organization)?;
     let row = client
         .query_one(Statement::from_sql_and_values(
             client.get_database_backend(),
-            "SELECT value FROM meta WHERE module = $1 AND key1 = $2 AND key2 = $3 AND start_dt = 0",
-            ["rbac".into(), organization.into(), "policy".into()],
+            format!("{POLICY_VALUE}$1"),
+            [organization.into()],
         ))
         .await?
         .context("RBAC policy has not been initialized")?;
-    let value: String = row.try_get("", "value")?;
-    decode_policy(value.as_bytes(), organization)
+    Ok(row.try_get("", "value")?)
 }
 
 async fn replace_policy_on<C: ConnectionTrait>(
@@ -532,6 +513,28 @@ fn validate_organization(organization: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether `subject` may take every action on each resource, in order.
+fn decide(
+    engine: &Engine,
+    subject: &str,
+    organization: &str,
+    actions: &[Action],
+    resources: &[Resource],
+) -> Result<Vec<bool>> {
+    ensure!(!actions.is_empty(), "RBAC decision needs an action");
+    resources
+        .iter()
+        .map(|resource| {
+            for action in actions {
+                if !engine.authorize(subject, organization, *action, resource)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })
+        .collect()
+}
+
 fn decode_policy(bytes: &[u8], organization: &str) -> Result<PolicyDocument> {
     let document: PolicyDocument = serde_json::from_slice(bytes)?;
     document.validate()?;
@@ -569,11 +572,76 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use sea_orm::{ConnectOptions, Database, DatabaseBackend, DatabaseConnection, Schema};
+    use sea_orm::{
+        ConnectOptions, Database, DatabaseBackend, DatabaseConnection, DbErr, ExecResult,
+        QueryResult, Schema,
+    };
 
     use super::*;
 
     static SCHEMA_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    /// Each decision for a resolved subject ID, as the request paths make it.
+    async fn allowed_subject_resource_actions_on<C: ConnectionTrait>(
+        client: &C,
+        subject: &str,
+        organization: &str,
+        actions: &[Action],
+        resources: &[Resource],
+    ) -> Result<Vec<bool>> {
+        let (subject, engine) = policy_for_on(client, Subject::Id(subject), organization).await?;
+        decide(&engine, &subject, organization, actions, resources)
+    }
+
+    /// A connection that counts the statements a decision sends.
+    struct Counting<'a> {
+        inner: &'a DatabaseConnection,
+        statements: AtomicU64,
+    }
+
+    impl<'a> Counting<'a> {
+        fn new(inner: &'a DatabaseConnection) -> Self {
+            Self {
+                inner,
+                statements: AtomicU64::new(0),
+            }
+        }
+
+        fn take(&self) -> u64 {
+            self.statements.swap(0, Ordering::Relaxed)
+        }
+
+        fn count(&self) {
+            self.statements.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ConnectionTrait for Counting<'_> {
+        fn get_database_backend(&self) -> DatabaseBackend {
+            self.inner.get_database_backend()
+        }
+
+        async fn execute(&self, stmt: Statement) -> Result<ExecResult, DbErr> {
+            self.count();
+            self.inner.execute(stmt).await
+        }
+
+        async fn execute_unprepared(&self, sql: &str) -> Result<ExecResult, DbErr> {
+            self.count();
+            self.inner.execute_unprepared(sql).await
+        }
+
+        async fn query_one(&self, stmt: Statement) -> Result<Option<QueryResult>, DbErr> {
+            self.count();
+            self.inner.query_one(stmt).await
+        }
+
+        async fn query_all(&self, stmt: Statement) -> Result<Vec<QueryResult>, DbErr> {
+            self.count();
+            self.inner.query_all(stmt).await
+        }
+    }
 
     async fn database() -> DatabaseConnection {
         let client = match std::env::var("O2_RBAC_TEST_POSTGRES_URL") {
@@ -945,6 +1013,193 @@ mod tests {
                 .await
                 .unwrap(),
             vec![true, false]
+        );
+    }
+
+    async fn grant_viewer_and_token(db: &DatabaseConnection, token: &str) -> PolicyDocument {
+        let backend = db.get_database_backend();
+        let table = Schema::new(backend)
+            .create_table_from_entity(crate::table::entity::org_ingestion_tokens::Entity);
+        db.execute(backend.build(&table)).await.unwrap();
+        db.execute(Statement::from_sql_and_values(backend,
+            "INSERT INTO org_ingestion_tokens(id,org_id,name,token,description,is_default,enabled,created_by,created_at,updated_at) VALUES($1,'org','collector','secret','',false,true,'admin',0,0)",
+            [token.into()])).await.unwrap();
+        let original = bootstrap_on(db, "root@example.test", "org").await.unwrap();
+        let mut grants = original.grants.clone();
+        for (subject, role) in [
+            ("viewer-id".to_string(), Role::Viewer),
+            (format!("org-token:{token}"), Role::Ingester),
+        ] {
+            grants.push(Grant {
+                subject,
+                role,
+                resources: vec![Resource::stream("logs", "api")],
+            });
+        }
+        replace_policy_on(db, "root@example.test", "org", 1, grants)
+            .await
+            .unwrap();
+        original
+    }
+
+    async fn api_decision<C: ConnectionTrait>(
+        client: &C,
+        subject: Subject<'_>,
+        action: Action,
+    ) -> Result<Vec<bool>> {
+        let (subject, engine) = policy_for_on(client, subject, "org").await?;
+        let api = [Resource::stream("logs", "api")];
+        decide(&engine, &subject, "org", &[action], &api)
+    }
+
+    #[tokio::test]
+    async fn one_decision_is_one_statement_for_ids_emails_and_tokens() {
+        let db = database().await;
+        let token = "000000000000000000000000001";
+        grant_viewer_and_token(&db, token).await;
+        let counting = Counting::new(&db);
+        let token_subject = format!("org-token:{token}");
+        for (subject, action) in [
+            (Subject::Id("viewer-id"), Action::Query),
+            (Subject::Email("Viewer@Example.test"), Action::Query),
+            (Subject::Id(&token_subject), Action::Ingest),
+        ] {
+            assert_eq!(
+                api_decision(&counting, subject, action).await.unwrap(),
+                [true]
+            );
+            assert_eq!(counting.take(), 1);
+        }
+        let api = [Resource::stream("logs", "api")];
+        assert_eq!(
+            allowed_subject_resource_actions_on(
+                &counting,
+                "viewer-id",
+                "org",
+                &[Action::Query],
+                &api
+            )
+            .await
+            .unwrap(),
+            vec![true]
+        );
+        assert_eq!(counting.take(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_changed_policy_text_is_honored_on_the_next_check() {
+        let db = database().await;
+        let token = "000000000000000000000000001";
+        let original = grant_viewer_and_token(&db, token).await;
+        let query = |subject| api_decision(&db, subject, Action::Query);
+        assert_eq!(query(Subject::Id("viewer-id")).await.unwrap(), vec![true]);
+        assert_eq!(
+            query(Subject::Email("viewer@example.test")).await.unwrap(),
+            vec![true]
+        );
+        replace_policy_on(&db, "root@example.test", "org", 2, original.grants)
+            .await
+            .unwrap();
+        assert_eq!(query(Subject::Id("viewer-id")).await.unwrap(), vec![false]);
+        assert_eq!(
+            query(Subject::Email("viewer@example.test")).await.unwrap(),
+            vec![false]
+        );
+        db.execute_unprepared("UPDATE meta SET value='not json'")
+            .await
+            .unwrap();
+        assert!(query(Subject::Id("viewer-id")).await.is_err());
+        assert!(query(Subject::Id("root-id")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_one_statement_resolves_and_admits_subjects_as_the_separate_reads_did() {
+        let db = database().await;
+        let token = "000000000000000000000000001";
+        grant_viewer_and_token(&db, token).await;
+        for (id, email) in [
+            ("mixed-id", "Mixed@Example.test"),
+            ("upper-id", "Case@Example.test"),
+            ("lower-id", "case@example.test"),
+        ] {
+            db.execute(Statement::from_sql_and_values(db.get_database_backend(),
+                "INSERT INTO users(id,email,first_name,last_name,password,salt,is_root,user_type,created_at,updated_at,must_reset_password) VALUES($1,$2,'','','','',false,0,0,0,false)",
+                [id.into(), email.into()])).await.unwrap();
+        }
+        db.execute_unprepared("INSERT INTO org_users VALUES ('Mixed@Example.test', 'org'), ('Case@Example.test', 'org'), ('case@example.test', 'org')")
+            .await
+            .unwrap();
+        for email in [
+            "viewer@example.test",
+            "VIEWER@example.test",
+            "root@example.test",
+            "mixed@example.test",
+            "Case@Example.test",
+            "CASE@example.test",
+            "case@example.test",
+        ] {
+            let expected = get_id_by_email_with(&db, email).await.unwrap().unwrap();
+            let (subject, _) = subject_policy_on(&db, Subject::Email(email), "org")
+                .await
+                .unwrap();
+            assert_eq!(subject, expected, "{email}");
+        }
+        assert!(
+            subject_policy_on(&db, Subject::Email("missing@example.test"), "org")
+                .await
+                .is_err()
+        );
+        // Root needs no membership row; a removed member and an unknown ID are refused.
+        assert!(
+            subject_policy_on(&db, Subject::Id("root-id"), "org")
+                .await
+                .is_ok()
+        );
+        db.execute_unprepared("DELETE FROM org_users WHERE email = 'viewer@example.test'")
+            .await
+            .unwrap();
+        for subject in [
+            Subject::Id("viewer-id"),
+            Subject::Email("viewer@example.test"),
+            Subject::Id("missing-id"),
+            Subject::Id("bad:namespace"),
+        ] {
+            assert!(subject_policy_on(&db, subject, "org").await.is_err());
+        }
+        // Root is a member of every organization, but one without a policy decides nothing.
+        assert!(
+            subject_policy_on(&db, Subject::Id("root-id"), "other")
+                .await
+                .is_ok_and(|(_, policy)| policy.is_none())
+        );
+        assert!(
+            policy_for_on(&db, Subject::Id("root-id"), "other")
+                .await
+                .is_err()
+        );
+        let token_subject = format!("org-token:{token}");
+        assert!(
+            subject_policy_on(&db, Subject::Id(&token_subject), "org")
+                .await
+                .is_ok()
+        );
+        db.execute_unprepared("UPDATE org_ingestion_tokens SET enabled = false")
+            .await
+            .unwrap();
+        assert!(
+            subject_policy_on(&db, Subject::Id(&token_subject), "org")
+                .await
+                .is_err()
+        );
+        db.execute_unprepared(
+            "UPDATE org_ingestion_tokens SET enabled = true, created_by = 'system'",
+        )
+        .await
+        .unwrap();
+        assert!(
+            subject_policy_on(&db, Subject::Id(&token_subject), "org")
+                .await
+                .is_err()
         );
     }
 }

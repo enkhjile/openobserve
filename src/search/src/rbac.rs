@@ -177,8 +177,9 @@ pub async fn authorize_current(
     if !infra::rbac::enabled() {
         return Ok(());
     }
-    let subject = infra::rbac::caller::current_subject().await?;
-    authorize_subject_event(sql, org, stream_type, &subject, event).await?;
+    let caller = infra::rbac::caller::current();
+    let subject = infra::rbac::caller::policy_subject(caller.as_ref())?;
+    authorize_statements([sql], org, stream_type, subject, event).await?;
     Ok(())
 }
 
@@ -197,8 +198,8 @@ pub async fn authorize_batch<'a>(
     let email = user
         .filter(|user| !user.is_empty())
         .ok_or_else(|| anyhow::anyhow!("RBAC execution identity required"))?;
-    let subject = infra::rbac::user_subject(email).await?;
-    authorize_statements(statements, org, stream_type, &subject, event).await?;
+    let subject = infra::rbac::Subject::Email(email);
+    authorize_statements(statements, org, stream_type, subject, event).await?;
     Ok(())
 }
 
@@ -218,6 +219,8 @@ pub async fn authorize_subject_event(
     subject: &str,
     event: Option<config::meta::search::SearchEventType>,
 ) -> Result<Vec<infra::rbac::Resource>> {
+    ensure!(!subject.is_empty(), "RBAC execution identity required");
+    let subject = infra::rbac::Subject::Id(subject);
     authorize_statements([sql], org, stream_type, subject, event).await
 }
 
@@ -225,10 +228,9 @@ async fn authorize_statements<'a>(
     statements: impl IntoIterator<Item = &'a str>,
     org: &str,
     stream_type: StreamType,
-    subject: &str,
+    subject: infra::rbac::Subject<'_>,
     event: Option<config::meta::search::SearchEventType>,
 ) -> Result<Vec<infra::rbac::Resource>> {
-    ensure!(!subject.is_empty(), "RBAC execution identity required");
     let prefix = format!("{org}/");
     let forbidden: Vec<String> = transform::QUERY_FUNCTIONS
         .iter()
@@ -248,7 +250,8 @@ async fn authorize_statements<'a>(
         !resources.is_empty(),
         "RBAC requires explicit source streams"
     );
-    infra::rbac::authorize_subject_all(subject, org, required_actions(event), &resources).await?;
+    // RBAC off decides nothing; the sources are still checked so a bad query fails the same way.
+    infra::rbac::authorize_all(subject, org, required_actions(event), &resources).await?;
     Ok(resources)
 }
 
@@ -320,8 +323,8 @@ async fn authorize(
     let user = user
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("RBAC execution identity required"))?;
-    let subject = infra::rbac::user_subject(user).await?;
-    authorize_subject_event(sql, org, stream_type, &subject, event).await?;
+    let subject = infra::rbac::Subject::Email(user);
+    authorize_statements([sql], org, stream_type, subject, event).await?;
     Ok(())
 }
 

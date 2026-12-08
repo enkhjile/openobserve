@@ -13,7 +13,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+use std::collections::HashSet;
+
 use config::meta::pipeline::Pipeline;
+use sea_orm::{ConnectionTrait, Statement, Value};
 use sqlx::{FromRow, Row};
 
 use crate::errors::Result;
@@ -24,6 +27,9 @@ tokio::task_local! {
 
 const RECORD_SUBJECT: &str =
     "UPDATE pipeline SET execution_subject = $1 WHERE id = $2 AND org = $3";
+
+/// Names bound in one `IN` list, well under SQLite's 32766 and PostgreSQL's 65535 parameters.
+const NAMES_PER_QUERY: usize = 1000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PipelineExecution {
@@ -120,26 +126,57 @@ pub(super) async fn record_postgres(
 }
 
 pub async fn has_enabled_source(org: &str, stream: &str, stream_type: &str) -> Result<bool> {
-    let sql = "SELECT COUNT(*) FROM pipeline WHERE enabled = true AND source_type = 'realtime' AND stream_org = $1 AND stream_name = $2 AND stream_type = $3";
-    let count: i64 = if matches!(
-        config::meta::meta_store::MetaStore::from(config::get_config().common.meta_store.as_str()),
-        config::meta::meta_store::MetaStore::PostgreSQL
-    ) {
-        sqlx::query_scalar(sql)
-            .bind(org)
-            .bind(stream)
-            .bind(stream_type)
-            .fetch_one(&crate::db::postgres::CLIENT_RW.clone())
-            .await?
-    } else {
-        sqlx::query_scalar(sql)
-            .bind(org)
-            .bind(stream)
-            .bind(stream_type)
-            .fetch_one(&crate::db::sqlite::CLIENT_RW.clone())
-            .await?
-    };
-    Ok(count > 0)
+    let streams = [stream.to_owned()];
+    Ok(enabled_sources(org, &streams, stream_type)
+        .await?
+        .contains(stream))
+}
+
+/// The `streams` that feed an enabled realtime pipeline, read from the primary in one query.
+pub async fn enabled_sources(
+    org: &str,
+    streams: &[String],
+    stream_type: &str,
+) -> Result<HashSet<String>> {
+    enabled_sources_on(
+        crate::db::get_orm_client_rw().await,
+        org,
+        streams,
+        stream_type,
+    )
+    .await
+}
+
+async fn enabled_sources_on<C: ConnectionTrait>(
+    client: &C,
+    org: &str,
+    streams: &[String],
+    stream_type: &str,
+) -> Result<HashSet<String>> {
+    let mut enabled = HashSet::new();
+    for names in streams.chunks(NAMES_PER_QUERY) {
+        let placeholders: Vec<String> = (3..names.len() + 3).map(|i| format!("${i}")).collect();
+        let sql = format!(
+            "SELECT DISTINCT stream_name FROM pipeline WHERE enabled = true AND source_type = 'realtime' AND stream_org = $1 AND stream_type = $2 AND stream_name IN ({})",
+            placeholders.join(",")
+        );
+        let values: Vec<Value> = [org, stream_type]
+            .into_iter()
+            .chain(names.iter().map(String::as_str))
+            .map(Value::from)
+            .collect();
+        let rows = client
+            .query_all(Statement::from_sql_and_values(
+                client.get_database_backend(),
+                sql,
+                values,
+            ))
+            .await?;
+        for row in rows {
+            enabled.insert(row.try_get::<String>("", "stream_name")?);
+        }
+    }
+    Ok(enabled)
 }
 
 async fn load(sql: &str, org: &str, key: &str) -> Result<Vec<PipelineExecution>> {
@@ -174,5 +211,46 @@ async fn load(sql: &str, org: &str, key: &str) -> Result<Vec<PipelineExecution>>
                 })
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sea_orm::{ConnectOptions, Database};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn enabled_sources_match_the_per_name_count() {
+        let mut options = ConnectOptions::new("sqlite::memory:");
+        options.max_connections(1);
+        let db = Database::connect(options).await.unwrap();
+        db.execute_unprepared("CREATE TABLE pipeline (enabled BOOLEAN, source_type TEXT, stream_org TEXT, stream_name TEXT, stream_type TEXT)")
+            .await
+            .unwrap();
+        db.execute_unprepared(
+            "INSERT INTO pipeline VALUES (true,'realtime','org','piped','metrics'), (true,'realtime','org','piped','metrics'), (false,'realtime','org','disabled','metrics'), (true,'scheduled','org','scheduled','metrics'), (true,'realtime','other','foreign','metrics'), (true,'realtime','org','logs','logs')",
+        )
+        .await
+        .unwrap();
+        let names: Vec<String> = ["piped", "disabled", "scheduled", "foreign", "logs", "plain"]
+            .map(String::from)
+            .into();
+        let enabled = enabled_sources_on(&db, "org", &names, "metrics")
+            .await
+            .unwrap();
+        assert_eq!(enabled, HashSet::from(["piped".to_string()]));
+        assert!(
+            enabled_sources_on(&db, "org", &[], "metrics")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let mut many: Vec<String> = (0..2 * NAMES_PER_QUERY).map(|i| format!("m{i}")).collect();
+        many.push("piped".into());
+        let enabled = enabled_sources_on(&db, "org", &many, "metrics")
+            .await
+            .unwrap();
+        assert_eq!(enabled, HashSet::from(["piped".to_string()]));
     }
 }

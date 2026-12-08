@@ -42,13 +42,14 @@ pub enum MemoryConsumer {
     IndexResultCache,
     StreamingAggsCache,
     MemoryQueue,
+    RbacPolicyCache,
     #[cfg(feature = "enterprise")]
     McpClientMetadataCache,
 }
 
 impl MemoryConsumer {
     /// In declaration order, so `consumer as usize` indexes it.
-    pub const ALL: [MemoryConsumer; 12 + cfg!(feature = "enterprise") as usize] = [
+    pub const ALL: [MemoryConsumer; 13 + cfg!(feature = "enterprise") as usize] = [
         MemoryConsumer::MemTable,
         MemoryConsumer::DataFusionPool,
         MemoryConsumer::FileMemoryCache,
@@ -61,6 +62,7 @@ impl MemoryConsumer {
         MemoryConsumer::IndexResultCache,
         MemoryConsumer::StreamingAggsCache,
         MemoryConsumer::MemoryQueue,
+        MemoryConsumer::RbacPolicyCache,
         #[cfg(feature = "enterprise")]
         MemoryConsumer::McpClientMetadataCache,
     ];
@@ -150,6 +152,12 @@ impl MemoryConsumer {
                 ratio_env: "ZO_MEMORY_RATIO_MEMORY_QUEUE",
                 ..spec
             },
+            MemoryConsumer::RbacPolicyCache => ConsumerSpec {
+                name: "rbac_policy_cache",
+                enabled_on: EnabledOn::RbacSwitch,
+                ratio_env: "ZO_MEMORY_RATIO_RBAC_POLICY_CACHE",
+                ..spec
+            },
             #[cfg(feature = "enterprise")]
             MemoryConsumer::McpClientMetadataCache => ConsumerSpec {
                 name: "mcp_client_metadata_cache",
@@ -209,6 +217,8 @@ pub enum EnabledOn {
     FileMemoryCacheSwitch,
     /// `ZO_QUEUE_STORE=memory`, which only local mode allows.
     MemoryQueueSwitch,
+    /// `ZO_RBAC_ENABLED`, on every node, since each one decides requests.
+    RbacSwitch,
     /// Every node serves `/oauth/authorize`, routers included.
     #[cfg(feature = "enterprise")]
     AnyNode,
@@ -227,6 +237,7 @@ impl EnabledOn {
                 switches.file_cache && (roles.querier || roles.scheduler)
             }
             EnabledOn::MemoryQueueSwitch => switches.memory_queue,
+            EnabledOn::RbacSwitch => switches.rbac,
             #[cfg(feature = "enterprise")]
             EnabledOn::AnyNode => true,
         }
@@ -238,6 +249,7 @@ impl EnabledOn {
 pub struct Switches {
     pub file_cache: bool,
     pub memory_queue: bool,
+    pub rbac: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -802,6 +814,7 @@ mod tests {
                 case.switches = Switches {
                     file_cache: switch,
                     memory_queue: switch,
+                    rbac: switch,
                 };
                 let allocation = allocate(&case).unwrap();
                 let total: usize = allocation
@@ -1097,6 +1110,7 @@ mod tests {
             (IndexResultCache, 0, 0, Scope::Process, false, ""),
             (StreamingAggsCache, 0, 0, Scope::Process, false, ""),
             (MemoryQueue, 0, 0, Scope::Process, false, ""),
+            (RbacPolicyCache, 0, 0, Scope::Process, false, ""),
             #[cfg(feature = "enterprise")]
             (McpClientMetadataCache, 0, 0, Scope::Process, false, ""),
         ];

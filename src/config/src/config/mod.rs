@@ -2345,8 +2345,6 @@ pub struct Search {
 pub struct Common {
     #[env_config(name = "ZO_RBAC_ENABLED", default = false)]
     pub rbac_enabled: bool,
-    #[env_config(name = "ZO_RBAC_POLICY_CACHE_ENTRIES", default = 64)]
-    pub rbac_policy_cache_entries: usize,
     #[env_config(name = "ZO_LOCAL_MODE", default = true)]
     pub local_mode: bool,
     // ZO_LOCAL_MODE_STORAGE is ignored when ZO_LOCAL_MODE is set to false

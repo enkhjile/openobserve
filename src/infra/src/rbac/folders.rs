@@ -17,6 +17,7 @@ use std::collections::BTreeSet;
 
 use anyhow::{Result, bail, ensure};
 use config::meta::folder::{DEFAULT_FOLDER, FolderType};
+use openobserve_rbac::Engine;
 use sea_orm::{ColumnTrait, EntityTrait, JoinType, QueryFilter, QuerySelect, RelationTrait};
 
 use super::{Action, Resource, ResourceKind, caller};
@@ -33,8 +34,10 @@ pub async fn visible_folders(
     if !super::enabled() {
         return Ok(None);
     }
-    let subject = caller::current_subject().await?;
-    visible_folders_for(&subject, organization, folder_type).await
+    let caller = caller::current();
+    let subject = caller::policy_subject(caller.as_ref())?;
+    let (subject, engine) = super::policy_for(subject, organization).await?;
+    visible_folders_for(&engine, &subject, organization, folder_type).await
 }
 
 /// Requires Write on every object and a visible destination, so one denial moves nothing.
@@ -48,22 +51,30 @@ pub async fn authorize_folder_move(
         return Ok(());
     }
     let kind = object_kind(folder_type)?;
-    let subject = caller::current_subject().await?;
+    let caller = caller::current();
+    let subject = caller::policy_subject(caller.as_ref())?;
+    let (subject, engine) = super::policy_for(subject, organization).await?;
     let resources: Vec<_> = ids.iter().map(|id| Resource::new(kind, id)).collect();
-    super::authorize_subject_all(&subject, organization, &[Action::Write], &resources).await?;
-    let visible = visible_folders_for(&subject, organization, folder_type).await?;
+    super::permits_all(
+        &engine,
+        &subject,
+        organization,
+        &[Action::Write],
+        &resources,
+    )?;
+    let visible = visible_folders_for(&engine, &subject, organization, folder_type).await?;
     ensure!(super::readable(&visible, destination), "RBAC access denied");
     Ok(())
 }
 
 async fn visible_folders_for(
+    engine: &Engine,
     subject: &str,
     organization: &str,
     folder_type: FolderType,
 ) -> Result<Option<BTreeSet<String>>> {
     let kind = object_kind(folder_type)?;
-    let Some(readable) = super::readable_subject_object_ids(subject, organization, kind).await?
-    else {
+    let Some(readable) = engine.readable_names(subject, organization, kind)? else {
         return Ok(None);
     };
     let mut visible = BTreeSet::from([DEFAULT_FOLDER.to_owned()]);

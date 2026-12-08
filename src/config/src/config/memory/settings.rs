@@ -42,6 +42,7 @@ pub struct Memory {
     pub index: IndexCache,
     pub metrics: MetricsCache,
     pub queue: MemoryQueue,
+    pub rbac: RbacCache,
     #[cfg(feature = "enterprise")]
     pub mcp: McpCache,
     pub allocation: Allocation,
@@ -202,6 +203,16 @@ pub struct MemoryQueue {
     pub ratio: u32,
 }
 
+#[derive(Serialize, EnvConfig, Default)]
+pub struct RbacCache {
+    #[env_config(
+        name = "ZO_MEMORY_RATIO_RBAC_POLICY_CACHE",
+        default = 1,
+        help = "Share of the memory budget for compiled RBAC policies on every node when ZO_RBAC_ENABLED is on: an integer 0-100; 0 compiles the policy on every decision."
+    )]
+    pub policy_ratio: u32,
+}
+
 #[cfg(feature = "enterprise")]
 #[derive(Serialize, EnvConfig, Default)]
 pub struct McpCache {
@@ -256,6 +267,7 @@ fn budget_inputs(cfg: &Config) -> BudgetInputs {
         switches: Switches {
             file_cache: memory.file_cache.enabled,
             memory_queue: cfg.common.queue_store == "memory",
+            rbac: cfg.common.rbac_enabled,
         },
         merge_threads: cfg.limit.file_merge_thread_num,
         pool_unbounded: matches!(
@@ -296,6 +308,7 @@ fn consumer_setting(
         MemoryConsumer::IndexResultCache => memory.index.result_cache_ratio,
         MemoryConsumer::StreamingAggsCache => memory.datafusion.streaming_aggs_ratio,
         MemoryConsumer::MemoryQueue => memory.queue.ratio,
+        MemoryConsumer::RbacPolicyCache => memory.rbac.policy_ratio,
         #[cfg(feature = "enterprise")]
         MemoryConsumer::McpClientMetadataCache => memory.mcp.client_metadata_ratio,
     };
@@ -546,6 +559,7 @@ mod tests {
             (IndexResultCache, "0"),
             (StreamingAggsCache, "1"),
             (MemoryQueue, "1"),
+            (RbacPolicyCache, "1"),
             #[cfg(feature = "enterprise")]
             (McpClientMetadataCache, "1"),
         ];
@@ -581,6 +595,28 @@ mod tests {
             cfg.memory.queue.ratio = 0;
         });
         assert_eq!(quota(&off, MemoryConsumer::MemoryQueue), 0);
+    }
+
+    #[test]
+    fn test_rbac_policy_cache_gets_a_quota_on_every_node_only_with_rbac() {
+        for node_role in ["router", "ingester", "querier", "compactor", "all"] {
+            let on = resolved(node_role, |cfg| cfg.common.rbac_enabled = true);
+            assert!(
+                quota(&on, MemoryConsumer::RbacPolicyCache) > 0,
+                "{node_role}"
+            );
+            let off = resolved(node_role, |_| {});
+            assert_eq!(
+                quota(&off, MemoryConsumer::RbacPolicyCache),
+                0,
+                "{node_role}"
+            );
+        }
+        let zero = resolved("all", |cfg| {
+            cfg.common.rbac_enabled = true;
+            cfg.memory.rbac.policy_ratio = 0;
+        });
+        assert_eq!(quota(&zero, MemoryConsumer::RbacPolicyCache), 0);
     }
 
     #[test]

@@ -19,7 +19,7 @@ use axum::{
     Router,
     body::Body,
     http::{Request, StatusCode},
-    routing::{get, patch, post},
+    routing::{get, patch},
 };
 use config::meta::dashboards::reports::{Report, ReportExecutionContext};
 use infra::rbac::{Grant, Resource, ResourceKind, Role};
@@ -32,7 +32,7 @@ const EDITOR: &str = "editor@folders.test";
 
 fn app() -> Router {
     use crate::request::{
-        dashboards::{create_dashboard, move_dashboards, reports::move_reports},
+        dashboards::{create_dashboard, list_dashboards, move_dashboards, reports::move_reports},
         folders::{create_folder, get_folder, get_folder_by_name, list_folders},
     };
     Router::new()
@@ -48,7 +48,10 @@ fn app() -> Router {
             "/v2/{org_id}/folders/{folder_type}/name/{folder_name}",
             get(get_folder_by_name),
         )
-        .route("/{org_id}/dashboards", post(create_dashboard))
+        .route(
+            "/{org_id}/dashboards",
+            get(list_dashboards).post(create_dashboard),
+        )
         .route("/{org_id}/dashboards/move", patch(move_dashboards))
         .route("/v2/{org_id}/reports/move", patch(move_reports))
 }
@@ -90,7 +93,11 @@ async fn folder(name: &str) -> String {
 }
 
 async fn dashboard(folder: &str) -> String {
-    let body = json!({"version": 8, "title": folder, "description": "",
+    titled_dashboard(folder, folder).await
+}
+
+async fn titled_dashboard(folder: &str, title: &str) -> String {
+    let body = json!({"version": 8, "title": title, "description": "",
         "tabs": [{"tabId": "main", "name": "Main", "panels": []}]});
     let uri = format!("/{ORG}/dashboards?folder={folder}");
     let (status, dashboard) = call("POST", &uri, Some(body)).await;
@@ -347,4 +354,72 @@ async fn rbac_refuses_moving_a_scoped_report_out_of_its_folder() {
 
     assert_eq!(mv(vec![&plain]).await.0, StatusCode::OK);
     assert_eq!(report_folder(&plain).await, destination);
+}
+
+#[tokio::test]
+async fn rbac_dashboard_pages_hold_only_readable_dashboards() {
+    if ran_in_child("rbac_dashboard_pages_hold_only_readable_dashboards") {
+        return;
+    }
+    fixture().await;
+    let team = folder("team").await;
+    let mut ids = Vec::new();
+    for title in ["page-0", "page-1", "page-2", "page-3", "page-4", "page-5"] {
+        ids.push(titled_dashboard(&team, title).await);
+    }
+    let unpaged =
+        || config::meta::dashboards::ListDashboardsParams::new(ORG).where_title_contains("page");
+    let params = |page: u64| unpaged().paginate(2, page);
+    let dashboard_ids = |list: Vec<(
+        config::meta::folder::Folder,
+        config::meta::dashboards::Dashboard,
+    )>| {
+        list.into_iter()
+            .map(|(_, dashboard)| dashboard.dashboard_id().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let page = |page: u64| async move {
+        dashboard_ids(
+            crate::rbac::list_dashboards(EDITOR, params(page))
+                .await
+                .unwrap(),
+        )
+    };
+    let readable = [ids[1].clone(), ids[3].clone(), ids[4].clone()];
+    grant(&[
+        (Role::Viewer, &ids[1]),
+        (Role::Editor, &ids[3]),
+        (Role::Viewer, &ids[4]),
+    ])
+    .await;
+    let mut expected = openobserve_core::dashboards::list_dashboards(EDITOR, unpaged())
+        .await
+        .map(dashboard_ids)
+        .unwrap();
+    expected.retain(|id| readable.contains(id));
+    assert_eq!(expected.len(), readable.len());
+    for (index, chunk) in (0..).zip(expected.chunks(2)) {
+        assert_eq!(page(index).await, chunk, "page {index}");
+    }
+    assert!(page(2).await.is_empty());
+    let uri = format!("/{ORG}/dashboards?title=page&pageSize=2");
+    let (status, body) = call("GET", &uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let listed: Vec<_> = body["dashboards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["dashboard_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(listed, expected[..2]);
+
+    grant(&[(Role::Viewer, "*")]).await;
+    for index in 0..4 {
+        let unrestricted = openobserve_core::dashboards::list_dashboards(EDITOR, params(index))
+            .await
+            .map(dashboard_ids)
+            .unwrap();
+        assert_eq!(page(index).await, unrestricted, "page {index}");
+    }
+    assert_eq!(page(0).await, [ids[0].clone(), ids[1].clone()]);
 }

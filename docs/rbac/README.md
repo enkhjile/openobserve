@@ -7,7 +7,7 @@ This adds organization-scoped, role-based access control to the Community Editio
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `ZO_RBAC_ENABLED` | `false` | Enable RBAC. Off restores stock OpenObserve authorization. |
-| `ZO_RBAC_POLICY_CACHE_ENTRIES` | `64` | Compiled policies a process may reuse. Reuse requires the whole stored policy to match, so revocation still applies at the next decision. `0` disables reuse. |
+| `ZO_MEMORY_RATIO_RBAC_POLICY_CACHE` | `1` | Share of the memory budget (`ZO_MEMORY_BUDGET_PERCENT`) for compiled policies, on every node while RBAC is on. Each decision still reads the stored policy text from the primary database and reuses a compiled policy only when that text matches exactly, so revocation applies at the next decision. The least recently used organizations are dropped first; `0` compiles the policy on every decision. |
 
 Upgrade every node, including schedulers, ingesters and queriers, before enabling RBAC, and keep routers and data nodes on the same setting.
 

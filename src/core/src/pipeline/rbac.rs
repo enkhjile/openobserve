@@ -13,7 +13,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use anyhow::{Result, bail, ensure};
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail, ensure};
 use config::meta::{
     pipeline::{
         Pipeline, PipelineKind,
@@ -23,7 +25,7 @@ use config::meta::{
 };
 use infra::{
     pipeline::execution::PipelineExecution,
-    rbac::{Action, Resource, ResourceKind},
+    rbac::{Action, Engine, Resource, ResourceKind, Subject},
 };
 use ingestion_common::IngestUser;
 
@@ -87,34 +89,31 @@ pub fn resources(pipeline: &Pipeline) -> Result<Vec<Resource>> {
     Ok(resources)
 }
 
-/// The ingest decision for each resource, for a verified user or this org's ingestion token.
-pub async fn allowed_ingest(
+/// Fails unless `user` may ingest into every resource. Returns the subject a scoped pipeline
+/// runs as with the policy it was checked on; `None` for a system job.
+pub async fn authorize_ingest(
     org: &str,
     user: &IngestUser,
     resources: &[Resource],
-) -> Result<Vec<bool>> {
-    match user {
+) -> Result<Option<(String, Arc<Engine>)>> {
+    let token;
+    let subject = match user {
         // Only server code builds a system job; reading what it writes still needs a grant.
-        IngestUser::SystemJob(_) => Ok(vec![true; resources.len()]),
-        IngestUser::User(email) => {
-            infra::rbac::allowed_resources(email, org, Action::Ingest, resources).await
-        }
+        IngestUser::SystemJob(_) => return Ok(None),
+        IngestUser::User(email) => Subject::Email(email),
         IngestUser::OrgToken(principal) if principal.org_id == org => {
-            infra::rbac::allowed_ingestion_token_resources(org, &principal.token_id, resources)
-                .await
+            token = format!("org-token:{}", principal.token_id);
+            Subject::Id(&token)
         }
         _ => bail!("Scoped ingestion identity required"),
+    };
+    let (subject, engine) = infra::rbac::policy_for(subject, org).await?;
+    // An empty batch writes nothing, so only the identity is checked.
+    if !resources.is_empty() {
+        infra::rbac::permits_all(&engine, &subject, org, &[Action::Ingest], resources)
+            .context("Ingestion destination access denied")?;
     }
-}
-
-/// Fails unless `user` may ingest into every resource.
-pub async fn authorize_ingest(org: &str, user: &IngestUser, resources: &[Resource]) -> Result<()> {
-    let decisions = allowed_ingest(org, user, resources).await?;
-    ensure!(
-        decisions.len() == resources.len() && decisions.into_iter().all(|allowed| allowed),
-        "Ingestion destination access denied"
-    );
-    Ok(())
+    Ok(Some((subject, engine)))
 }
 
 /// Authorizes a log destination and every scoped pipeline output for `user`, before any write.
@@ -123,10 +122,12 @@ async fn authorize_log_destinations(
     stream: &str,
     user: &IngestUser,
 ) -> infra::errors::Result<Vec<ExecutablePipeline>> {
-    authorize_ingest(org, user, &[Resource::stream("logs", stream)])
+    let resolved = authorize_ingest(org, user, &[Resource::stream("logs", stream)])
         .await
         .map_err(infra::rbac::denied)?;
-    load(org, stream, user).await.map_err(infra::rbac::denied)
+    load(org, stream, resolved)
+        .await
+        .map_err(infra::rbac::denied)
 }
 
 /// A handler's placeholder user, replaced by the org ingestion token the request verified.
@@ -213,7 +214,7 @@ async fn validate_save(pipeline: &Pipeline) -> Result<()> {
         pipeline: pipeline.clone(),
         subject,
     };
-    authorize(&pipeline.org, &[execution], None).await
+    authorize(&pipeline.org, &[execution], None, None).await
 }
 
 /// [`validate_save`] answered as a 403; callers run it before the stream-in-use check, whose
@@ -237,15 +238,15 @@ pub(super) async fn check_update(org: &str, id: &str) -> Result<(), PipelineErro
     authorize_update(org, id).await.map_err(|_| refusal())
 }
 
-pub async fn load(org: &str, stream: &str, user: &IngestUser) -> Result<Vec<ExecutablePipeline>> {
-    let trigger = match user {
-        // A scoped pipeline runs as a user, and a system job has none to run as.
-        IngestUser::SystemJob(_) => return Ok(Vec::new()),
-        IngestUser::User(email) => infra::rbac::user_subject(email).await?,
-        IngestUser::OrgToken(principal) if principal.org_id == org => {
-            format!("org-token:{}", principal.token_id)
-        }
-        _ => bail!("Pipeline requires a scoped ingestion identity"),
+/// The stream's scoped pipelines, run as the [`authorize_ingest`] subject; `None` is a system
+/// job, which runs none.
+pub async fn load(
+    org: &str,
+    stream: &str,
+    resolved: Option<(String, Arc<Engine>)>,
+) -> Result<Vec<ExecutablePipeline>> {
+    let Some((trigger, engine)) = resolved else {
+        return Ok(Vec::new());
     };
     let executions = infra::pipeline::execution::for_stream(org, stream).await?;
     for execution in &executions {
@@ -258,7 +259,7 @@ pub async fn load(org: &str, stream: &str, user: &IngestUser) -> Result<Vec<Exec
         resources(&pipeline)?;
     }
     if !executions.is_empty() {
-        authorize(org, &executions, Some(&trigger)).await?;
+        authorize(org, &executions, Some(&trigger), Some(engine)).await?;
     }
     let mut result = Vec::new();
     for execution in executions {
@@ -285,7 +286,7 @@ pub(super) async fn validate_execution(org: &str, context: Option<&ScopedContext
         stored == context.execution && stored.pipeline.enabled,
         "Pipeline changed before execution"
     );
-    authorize(org, &[stored], Some(&context.trigger)).await
+    authorize(org, &[stored], Some(&context.trigger), None).await
 }
 
 pub(super) fn validate_outputs(
@@ -315,10 +316,12 @@ pub(super) fn fail_run(reason: impl std::fmt::Display) -> Result<()> {
     Ok(())
 }
 
+/// `engine` is the policy `trigger` was already checked on in this request, if any.
 async fn authorize(
     org: &str,
     executions: &[PipelineExecution],
     trigger: Option<&str>,
+    engine: Option<Arc<Engine>>,
 ) -> Result<()> {
     let mut permissions = Vec::new();
     for execution in executions {
@@ -352,7 +355,7 @@ async fn authorize(
             permissions.push((subject.clone(), Action::Ingest, resource));
         }
     }
-    infra::rbac::authorize_pipeline_permissions(org, &permissions).await
+    infra::rbac::authorize_pipeline_permissions(org, trigger.zip(engine), &permissions).await
 }
 
 fn refusal() -> PipelineError {
@@ -500,11 +503,20 @@ mod tests {
                 crate::pipeline::db::set(&pipeline).await.unwrap();
                 let stored = infra::pipeline::execution::by_id("org", &pipeline.id).await;
                 assert_eq!(stored.unwrap().unwrap().subject, None);
-                let writer = IngestUser::OrgToken(config::meta::user::OrgIngestionPrincipal {
-                    org_id: "org".into(),
-                    token_id: "writer".into(),
-                });
-                let loaded = load("org", "rbac_legacy_input", &writer).await;
+                let policy = infra::rbac::PolicyDocument {
+                    schema_version: 1,
+                    version: 1,
+                    organization: "org".into(),
+                    grants: vec![infra::rbac::Grant {
+                        subject: "writer".into(),
+                        role: infra::rbac::Role::Ingester,
+                        resources: vec![Resource::stream("logs", "rbac_legacy_input")],
+                    }],
+                    destination_approvals: Vec::new(),
+                };
+                let engine = Arc::new(Engine::new(&policy).unwrap());
+                let writer = Some(("org-token:writer".to_string(), engine));
+                let loaded = load("org", "rbac_legacy_input", writer).await;
                 crate::pipeline::delete_pipeline(&pipeline.id)
                     .await
                     .unwrap();
@@ -526,11 +538,9 @@ mod tests {
             Resource::stream("logs", "usage"),
             Resource::stream("logs", "triggers"),
         ];
-        assert_eq!(
-            allowed_ingest("org", &job, &streams).await.unwrap(),
-            vec![true, true]
-        );
-        assert!(load("org", "usage", &job).await.unwrap().is_empty());
+        let resolved = authorize_ingest("org", &job, &streams).await.unwrap();
+        assert!(resolved.is_none());
+        assert!(load("org", "usage", resolved).await.unwrap().is_empty());
     }
 
     #[test]

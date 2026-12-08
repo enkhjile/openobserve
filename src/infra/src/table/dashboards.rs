@@ -13,6 +13,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+pub mod rbac;
+
 use std::collections::{HashMap, HashSet};
 
 use config::meta::{
@@ -380,6 +382,7 @@ async fn list_models(
         .find_also_related(folders::Entity)
         .filter(folders::Column::Org.eq(params.org_id))
         .filter(folders::Column::Type.eq::<i16>(folder_type_into_i16(FolderType::Dashboards)));
+    let query = rbac::narrow(query);
 
     // Apply the optional folder_id filter.
     let query = if let Some(folder_id) = &params.folder_id {

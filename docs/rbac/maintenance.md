@@ -13,6 +13,7 @@ The branch starts at upstream commit `c828ccec7a43f58e98cc51e0838b745544a15789`.
 | `src/search/src/rbac.rs`, `src/promql_service/src/rbac.rs` | SQL and PromQL source authorization |
 | `src/core/src/{alerts,pipeline,metrics}/rbac.rs`, `src/db/src/alerts/templates/rbac.rs` | Scheduled alerts, pipelines, metric batches and organization-local templates |
 | `src/core/src/dashboards/reports/{scoped,browser_scope}.rs` | Scoped report rendering and its browser sandbox |
+| `src/infra/src/table/dashboards/rbac.rs` | The task-local that narrows the dashboard list query to the dashboards a caller's named grants cover |
 | `src/api/http/src/handler/http/router/rbac*.rs` | Route permissions, org ingestion token identity, the RBAC management API and router-forwarding tests |
 | `**/*rbac_tests.rs` | RBAC regression tests that sit beside the upstream modules they test |
 | `web/src/components/iam/RbacPolicy.vue`, `web/src/composables/use{DashboardRbac,ApprovedAlertDestinations}.ts`, `web/src/services/rbac.ts` | IAM page, permission-aware UI, and their specs |
@@ -27,7 +28,9 @@ With RBAC off, every hook below leaves upstream behaviour unchanged. A file whos
 | Upstream file | Why |
 | --- | --- |
 | `Cargo.toml`, `Cargo.lock`, `src/core/Cargo.toml`, `src/infra/Cargo.toml` | Add the RBAC crate and its dependencies, and point the browser-protocol types at the vendored copy. |
-| `src/config/src/config/mod.rs` | The two `ZO_RBAC_*` settings. |
+| `src/config/src/config/mod.rs` | The `ZO_RBAC_ENABLED` setting. |
+| `src/config/src/config/memory/{mod,settings}.rs`, `src/jobs/src/job/metrics.rs` | Register the compiled-policy cache as the `rbac_policy_cache` memory consumer, sized by `ZO_MEMORY_RATIO_RBAC_POLICY_CACHE` while RBAC is on, and report its used bytes. |
+| `src/infra/src/table/dashboards.rs` | A `pub mod rbac;` line, and one `rbac::narrow` line in `list_models` that applies the readable IDs of an enclosing `rbac::scope`; outside a scope it changes nothing. |
 | `src/config/src/meta/{user,alerts/alert,dashboards/reports}.rs`, `src/ingestion_common/src/lib.rs` | Carry the verified ingestion-token identity and the recorded execution identity. |
 | `src/infra/src/lib.rs`, `src/infra/src/errors/mod.rs`, `src/core/src/http.rs` | Register the RBAC module, and keep authorization denials as HTTP 403 across RPC. |
 | `src/infra/src/table/{alerts,reports,entity}/…`, `src/infra/src/pipeline/{sqlite,postgres}.rs`, `src/core/src/pipeline/db.rs` | Store and read the recorded identity in the same transaction as the object. |

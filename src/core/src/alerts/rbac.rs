@@ -137,8 +137,8 @@ pub async fn authorize_execution(alert: &Alert) -> Result<Vec<Resource>> {
     let id = alert
         .id
         .ok_or_else(|| anyhow::anyhow!("Missing alert identity"))?;
-    infra::rbac::authorize_subject_all(
-        subject,
+    infra::rbac::authorize_all(
+        infra::rbac::Subject::Id(subject),
         &alert.org_id,
         &[Action::Read, Action::Write],
         &[Resource::new(ResourceKind::Alert, &id.to_string())],
