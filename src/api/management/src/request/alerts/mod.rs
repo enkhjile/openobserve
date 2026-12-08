@@ -3507,9 +3507,7 @@ pub async fn list_alerts(
                 (folder, alert, scheduled_jobs.remove(&key))
             })
             .filter_map(|item| ListAlertsResponseBodyItem::try_from(item).ok())
-            .filter(|item| {
-                !filter_readable_in_memory || readable.contains(&item.alert_id.to_string())
-            })
+            .filter(|item| readable.contains(&item.alert_id.to_string()))
             .collect()
     } else {
         vec![]

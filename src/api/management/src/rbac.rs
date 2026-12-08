@@ -77,23 +77,16 @@ impl Readable {
     }
 
     /// Narrows an optional ID predicate of a paginated query to the readable IDs. Returns `true`,
-    /// leaving `ids` unchanged, when that would bind too many IDs: the caller filters in memory.
+    /// leaving no predicate, when the readable IDs alone are too many to bind: filter in memory.
     pub(crate) fn restrict(&self, ids: &mut Option<Vec<String>>) -> bool {
         let Some(readable) = &self.0 else {
             return false;
         };
-        let narrowed: Vec<String> = match ids {
-            Some(ids) => ids
-                .iter()
-                .filter(|id| readable.contains(*id))
-                .cloned()
-                .collect(),
-            None => readable.iter().cloned().collect(),
-        };
-        if narrowed.len() > IDS_PER_QUERY {
-            return true;
+        match ids {
+            Some(ids) => ids.retain(|id| readable.contains(id)),
+            None if readable.len() > IDS_PER_QUERY => return true,
+            None => *ids = Some(readable.iter().cloned().collect()),
         }
-        *ids = Some(narrowed);
         false
     }
 }
@@ -299,9 +292,38 @@ mod tests {
         let mut tagged = Some(vec!["a1".to_string(), "x".to_string()]);
         assert!(!many.restrict(&mut tagged));
         assert_eq!(tagged, Some(vec!["a1".to_string()]));
+        // A tag list only ever shrinks, so it binds no more IDs than it did without RBAC.
+        let mut broad: Option<Vec<String>> =
+            Some((0..=IDS_PER_QUERY + 5).map(|n| format!("a{n}")).collect());
+        assert!(!many.restrict(&mut broad));
+        assert_eq!(broad.map(|ids| ids.len()), Some(IDS_PER_QUERY + 1));
 
         let mut open = None;
         assert!(!Readable(None).restrict(&mut open));
         assert!(open.is_none());
+    }
+
+    /// The upstream alert list holds these hooks; a sync that drops one would show unreadable
+    /// alerts, or a wrong page, to a caller with more readable IDs than one query binds.
+    #[test]
+    fn the_alert_list_keeps_its_readable_hooks() {
+        let source = include_str!("request/alerts/mod.rs");
+        // The row filter guards both the regular rows and the merged anomaly rows.
+        for (hook, count) in [
+            (
+                "let filter_readable_in_memory = readable.restrict(&mut params.tag_alert_ids);",
+                1,
+            ),
+            (
+                ".filter(|item| readable.contains(&item.alert_id.to_string()))",
+                2,
+            ),
+            (
+                "let list = if merges_extra || filter_readable_in_memory {",
+                1,
+            ),
+        ] {
+            assert_eq!(source.matches(hook).count(), count, "{hook}");
+        }
     }
 }
