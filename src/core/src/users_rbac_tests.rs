@@ -97,3 +97,21 @@ fn rbac_password_changes_cannot_cross_identity_boundaries() {
         );
     }
 }
+
+/// The behaviour is tested in `infra::rbac`; this pins the upstream hooks a sync could drop, which
+/// would let a re-invited member get their old grants back.
+#[test]
+fn removal_paths_still_revoke_departed_grants() {
+    let source = include_str!("users.rs");
+    for function in [
+        "pub async fn remove_user_from_org_with(",
+        "pub async fn delete_user(",
+    ] {
+        let body = &source[source.find(function).expect(function)..];
+        let body = &body[..body.find("\n}\n").expect(function)];
+        assert!(
+            body.contains("infra::rbac::revoke_departed("),
+            "{function} no longer revokes the departed member's grants"
+        );
+    }
+}
