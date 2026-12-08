@@ -17,8 +17,18 @@ use super::*;
 
 #[tokio::test]
 async fn rbac_rejects_report_execution_without_scoped_identity() {
+    let scoped_report = Report {
+        execution_context: Some(config::meta::dashboards::reports::ReportExecutionContext {
+            author_subject: "author".into(),
+            renderer_subject: "renderer".into(),
+            folder_id: "folder".into(),
+            destination_names: vec![],
+        }),
+        ..Default::default()
+    };
     if std::env::var_os("O2_REPORT_RBAC_TEST_CHILD").is_none() {
         assert!(!infra::rbac::enabled());
+        assert!(scoped::check_movable(&scoped_report).is_ok());
         assert!(matches!(
             Report::default().send_subscribers().await,
             Err(SendReportError::NoDashboards)
@@ -29,6 +39,9 @@ async fn rbac_rejects_report_execution_without_scoped_identity() {
         assert!(status.success());
         return;
     }
+    // The move writes back the row it read, so this check covers a save racing the move.
+    assert!(scoped::check_movable(&scoped_report).is_err());
+    assert!(scoped::check_movable(&Report::default()).is_ok());
     let error = Report::default().send_subscribers().await.unwrap_err();
     assert!(
         error.to_string().contains("scoped RBAC execution identity"),

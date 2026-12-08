@@ -654,6 +654,7 @@ pub async fn move_to_folder(
     let conn = get_orm_client_rw().await;
     for report_id in report_ids {
         let (curr_folder, report) = get_by_id(org_id, report_id).await?;
+        scoped::check_movable(&report)?;
 
         db::dashboards::reports::update_by_id(conn, report_id, Some(dst_folder_id), report)
             .await
