@@ -47,6 +47,8 @@ pub struct Scope {
 }
 
 const UNSUPPORTED: &str = "Unsupported or unauthorized scoped report configuration";
+const DENIED: &str = "Report authorization denied";
+const MOVE_UNSUPPORTED: &str = "Scoped report moves are unsupported";
 
 /// Binds a new report to `org` and its author; the error is the public denial message.
 pub async fn bind_new(
@@ -76,13 +78,11 @@ pub async fn bind_update(
     if !infra::rbac::enabled() {
         return Ok(());
     }
-    let (folder, _) = super::get_by_id(org, report_id)
-        .await
-        .map_err(|_| "Report authorization denied")?;
+    let (folder, _) = super::get_by_id(org, report_id).await.map_err(|_| DENIED)?;
     if (!report.org_id.is_empty() && report.org_id != org)
         || new_folder.is_some_and(|value| value != folder.folder_id)
     {
-        return Err("Scoped report moves are unsupported");
+        return Err(MOVE_UNSUPPORTED);
     }
     report.org_id = org.to_owned();
     bind(report, email, &folder.folder_id)
@@ -96,11 +96,9 @@ pub async fn check_move(org: &str, report_ids: &[String]) -> std::result::Result
         return Ok(());
     }
     for report_id in report_ids {
-        let (_, report) = super::get_by_id(org, report_id)
-            .await
-            .map_err(|_| "Report authorization denied")?;
+        let (_, report) = super::get_by_id(org, report_id).await.map_err(|_| DENIED)?;
         if report.execution_context.is_some() {
-            return Err("Scoped report moves are unsupported");
+            return Err(MOVE_UNSUPPORTED);
         }
     }
     Ok(())

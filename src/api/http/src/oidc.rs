@@ -279,9 +279,10 @@ mod tests {
         if std::env::var_os("O2_OIDC_LOGOUT_CHILD").is_none() {
             let directory =
                 std::env::temp_dir().join(format!("oidc-logout-{}", config::ider::uuid()));
-            let test = "oidc::tests::oidc_logout_ends_the_native_sessions_its_cookies_name";
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", test, "--nocapture"])
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!("{module}::oidc_logout_ends_the_native_sessions_its_cookies_name");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test, "--nocapture"])
                 .env("O2_OIDC_LOGOUT_CHILD", "1")
                 .env("ZO_DATA_DIR", &directory)
                 .env("ZO_OIDC_ENABLED", "true")
@@ -291,12 +292,16 @@ mod tests {
                     "ZO_OIDC_REDIRECT_URI",
                     "https://observe.example/auth/oidc/callback",
                 )
-                .status()
+                .output()
                 .unwrap();
             if directory.exists() {
                 std::fs::remove_dir_all(directory).unwrap();
             }
-            assert!(status.success());
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}"
+            );
             return;
         }
         assert!(config::get_config().oidc.enabled);

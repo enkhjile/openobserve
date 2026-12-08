@@ -28,16 +28,16 @@ struct PolicyCache {
 }
 
 impl PolicyCache {
-    async fn get(&self, document: &PolicyDocument, capacity: usize) -> Result<Arc<Engine>> {
+    fn get(&self, document: &PolicyDocument, capacity: usize) -> Result<Arc<Engine>> {
         if capacity == 0 {
-            return Ok(Arc::new(Engine::new(document).await?));
+            return Ok(Arc::new(Engine::new(document)?));
         }
         if let Some((stored, engine)) = self.entries.read().get(&document.organization)
             && stored == document
         {
             return Ok(engine.clone());
         }
-        let compiled = Arc::new(Engine::new(document).await?);
+        let compiled = Arc::new(Engine::new(document)?);
         let mut entries = self.entries.write();
         entries.insert(
             document.organization.clone(),
@@ -50,13 +50,11 @@ impl PolicyCache {
     }
 }
 
-pub(super) async fn engine(document: &PolicyDocument) -> Result<Arc<Engine>> {
-    CACHE
-        .get(
-            document,
-            config::get_config().common.rbac_policy_cache_entries,
-        )
-        .await
+pub(super) fn engine(document: &PolicyDocument) -> Result<Arc<Engine>> {
+    CACHE.get(
+        document,
+        config::get_config().common.rbac_policy_cache_entries,
+    )
 }
 
 #[cfg(test)]
@@ -65,8 +63,8 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test]
-    async fn rbac_compiled_policy_requires_exact_authoritative_content() {
+    #[test]
+    fn rbac_compiled_policy_requires_exact_authoritative_content() {
         let cache = PolicyCache::default();
         let subject = "a7b93c01-169d-4e95-a542-e6b48c929046";
         let mut document = PolicyDocument {
@@ -80,10 +78,10 @@ mod tests {
             }],
             destination_approvals: vec![],
         };
-        let first = cache.get(&document, 1).await.unwrap();
-        assert!(Arc::ptr_eq(&first, &cache.get(&document, 1).await.unwrap()));
+        let first = cache.get(&document, 1).unwrap();
+        assert!(Arc::ptr_eq(&first, &cache.get(&document, 1).unwrap()));
         document.grants[0].resources = vec![Resource::stream("logs", "other")];
-        let revoked = cache.get(&document, 1).await.unwrap();
+        let revoked = cache.get(&document, 1).unwrap();
         assert!(
             !revoked
                 .authorize(
@@ -95,11 +93,11 @@ mod tests {
                 .unwrap()
         );
         document.organization = "second".into();
-        cache.get(&document, 1).await.unwrap();
+        cache.get(&document, 1).unwrap();
         assert!(!cache.entries.read().contains_key("first"));
         assert!(!Arc::ptr_eq(
-            &cache.get(&document, 0).await.unwrap(),
-            &cache.get(&document, 1).await.unwrap()
+            &cache.get(&document, 0).unwrap(),
+            &cache.get(&document, 1).unwrap()
         ));
     }
 }

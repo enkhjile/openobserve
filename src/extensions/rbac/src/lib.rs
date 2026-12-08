@@ -220,7 +220,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub async fn new(document: &PolicyDocument) -> Result<Self> {
+    pub fn new(document: &PolicyDocument) -> Result<Self> {
         document.validate()?;
         let mut subjects: HashMap<String, Permissions> = HashMap::new();
         for grant in &document.grants {
@@ -480,11 +480,11 @@ mod tests {
         while documents < 120 {
             let document = random_document(&mut rng);
             if document.validate().is_err() {
-                assert!(Engine::new(&document).await.is_err());
+                assert!(Engine::new(&document).is_err());
                 continue;
             }
             documents += 1;
-            let engine = Engine::new(&document).await.unwrap();
+            let engine = Engine::new(&document).unwrap();
             let oracle = casbin(&document).await;
             for subject in SUBJECTS.into_iter().chain(["uuid-unknown"]) {
                 for organization in ["a", "b"] {

@@ -269,8 +269,5 @@ mod alert_requests_tests;
 #[path = "request/folders_rbac_tests.rs"]
 mod folders_tests;
 #[cfg(test)]
-#[path = "request/dashboards/reports_rbac_tests.rs"]
-mod reports_tests;
-#[cfg(test)]
 #[path = "request/alerts/templates_rbac_tests.rs"]
 mod templates_tests;

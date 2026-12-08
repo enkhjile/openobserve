@@ -53,7 +53,7 @@ pub async fn replace_destination_approvals(
         "RBAC policy version conflict"
     );
     ensure!(
-        Engine::new(&current).await?.authorize(
+        Engine::new(&current)?.authorize(
             &subject,
             org,
             Action::Manage,
@@ -129,7 +129,7 @@ pub async fn available_alert_destinations(
     );
     super::validate_subject(subject, org).await?;
     let policy = super::read_policy(org).await?;
-    let engine = super::cache::engine(&policy).await?;
+    let engine = super::cache::engine(&policy)?;
     ensure!(
         engine.authorize(
             subject,
@@ -196,7 +196,7 @@ pub async fn authorized_alert_destination_with_template(
     super::validate_subject(subject, org).await?;
     let policy = super::read_policy(org).await?;
     ensure!(!sources.is_empty(), "delivery authorization denied");
-    let engine = super::cache::engine(&policy).await?;
+    let engine = super::cache::engine(&policy)?;
     for source in sources {
         ensure!(
             source.kind == ResourceKind::Stream && source.name != "*" && source.stream_type != "*",
