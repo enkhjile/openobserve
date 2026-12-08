@@ -27,6 +27,30 @@ pub async fn start_transaction(marker: &str, expires_at: i64) -> Result<()> {
     Ok(())
 }
 
+/// Keeps a login's one-time secrets under `key` until the callback or `expires_at`.
+pub async fn save_pending(key: &str, stored: &str, expires_at: i64) -> Result<()> {
+    Entity::insert(session_model(key, stored, expires_at))
+        .exec(infra::db::get_orm_client_rw().await)
+        .await?;
+    Ok(())
+}
+
+/// Deletes and returns an unexpired pending login, so only one callback can use it. [strong]
+pub async fn take_pending(key: &str) -> Result<Option<String>> {
+    let client = infra::db::get_orm_client_rw().await;
+    let mut stmt = Entity::delete_many()
+        .filter(Column::SessionId.eq(key))
+        .filter(Column::ExpiresAt.gt(config::utils::time::now_micros()))
+        .into_query();
+    stmt.returning(Query::returning().column(Column::AccessToken));
+    let row = client
+        .query_one(client.get_database_backend().build(&stmt))
+        .await?;
+    Ok(row
+        .map(|row| row.try_get::<String>("", "access_token"))
+        .transpose()?)
+}
+
 /// Keep the marker on failure so a retried logout can revoke the issued session. [strong]
 pub async fn revoke(markers: Vec<String>, current: Option<String>) -> Result<()> {
     let transaction = infra::db::get_orm_client_rw().await.begin().await?;

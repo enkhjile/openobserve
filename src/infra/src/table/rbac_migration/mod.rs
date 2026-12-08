@@ -67,6 +67,21 @@ pub(super) async fn run(client: &DatabaseConnection) -> Result<(), anyhow::Error
     Ok(Migrator::up(client, None).await?)
 }
 
+/// Runs inside `migrate_on`'s lock and releases it on failure, so other nodes need not wait out
+/// the lock timeout.
+pub(super) async fn run_or_unlock(
+    client: &DatabaseConnection,
+    locker: &Option<dist_lock::Locker>,
+) -> Result<(), anyhow::Error> {
+    let applied = run(client).await;
+    if applied.is_err()
+        && let Err(e) = dist_lock::unlock(locker).await
+    {
+        log::error!("[RBAC] releasing the migration lock after a failed fork migration: {e}");
+    }
+    applied
+}
+
 async fn run_locked(client: &DatabaseConnection) -> Result<(), anyhow::Error> {
     let _turn = super::MIGRATION_LOCK.lock().await;
     let locker = dist_lock::lock("/database/migration", 0).await?;

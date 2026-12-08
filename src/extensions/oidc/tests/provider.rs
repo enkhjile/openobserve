@@ -10,7 +10,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
-use openobserve_oidc::{OidcProvider, ProviderSettings, random_secret};
+use openobserve_oidc::{OidcProvider, PendingLogin, ProviderSettings, random_secret};
 use rsa::{RsaPrivateKey, pkcs1::EncodeRsaPrivateKey, rand_core::OsRng, traits::PublicKeyParts};
 use serde_json::{Value, json};
 
@@ -127,7 +127,8 @@ async fn signed_login_claim_rejections_and_replay() {
         "azp",
     ] {
         let binding = random_secret();
-        let begin = provider.begin(&binding).await.unwrap();
+        let begin = provider.begin().await.unwrap();
+        let stored = begin.pending.to_stored(&binding);
         let url = url::Url::parse(&begin.url).unwrap();
         let params: HashMap<_, _> = url.query_pairs().into_owned().collect();
         assert_eq!(params["code_challenge_method"], "S256");
@@ -149,17 +150,12 @@ async fn signed_login_claim_rejections_and_replay() {
             *state.jwks.lock().unwrap() = json!({"keys": [rotated_jwk]});
         }
 
-        let result = provider.complete("code", &begin.state, &binding).await;
+        let pending = PendingLogin::from_stored(&stored, &binding).unwrap();
+        let result = provider.complete("code", pending).await;
         assert_eq!(
             result.is_ok(),
             matches!(case, "valid" | "rotation"),
             "{case}: {result:?}"
-        );
-        assert!(
-            provider
-                .complete("code", &begin.state, &binding)
-                .await
-                .is_err()
         );
     }
     server.abort();
@@ -206,16 +202,16 @@ async fn concurrent_discovery_outage_is_cached_and_recovers() {
     let mut tasks = tokio::task::JoinSet::new();
     for _ in 0..20 {
         let provider = provider.clone();
-        tasks.spawn(async move { provider.begin(&random_secret()).await.is_err() });
+        tasks.spawn(async move { provider.begin().await.is_err() });
     }
     while let Some(result) = tasks.join_next().await {
         assert!(result.unwrap());
     }
     assert_eq!(requests.load(Ordering::SeqCst), 1);
     healthy.store(true, Ordering::SeqCst);
-    assert!(provider.begin(&random_secret()).await.is_err());
+    assert!(provider.begin().await.is_err());
     tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
-    assert!(provider.begin(&random_secret()).await.is_ok());
+    assert!(provider.begin().await.is_ok());
     assert_eq!(requests.load(Ordering::SeqCst), 2);
     server.abort();
 }

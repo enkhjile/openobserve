@@ -1362,6 +1362,7 @@ pub async fn remove_user_from_org_with(
     }
     revoke_ai_chat_shares(org_id, email_id, user_id.as_deref()).await;
     revoke_mcp_grants(org_id, email_id, user_id.as_deref()).await;
+    infra::rbac::revoke_departed(org_id, user_id.as_deref()).await;
     Ok(MetaHttpResponse::ok("User removed from organization"))
 }
 
@@ -1388,6 +1389,7 @@ pub async fn delete_user(email_id: &str) -> Result<Response, Error> {
     let orgs = memberships_on_primary(email_id).await;
     for org_id in &orgs {
         revoke_mcp_grants(org_id, email_id, user_id.as_deref()).await;
+        infra::rbac::revoke_departed(org_id, user_id.as_deref()).await;
     }
     let deleted = db::user::delete(email_id).await;
     if deleted.is_ok() {

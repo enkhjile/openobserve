@@ -156,6 +156,8 @@ async fn oidc_sessions_and_account_bindings_fail_closed() {
     let (secret, first) = establish(identity("one", "one@example.com"), &HeaderMap::new())
         .await
         .unwrap();
+    // The session outlives the 5-minute ID token and lasts the configured maximum age.
+    assert!(first.expires_at >= chrono::Utc::now().timestamp() + 3500);
     let headers = cookie(&secret);
     assert_eq!(
         oidc::resolve_session(&headers, &Method::GET)
@@ -520,6 +522,30 @@ async fn oidc_sessions_and_account_bindings_fail_closed() {
     );
     assert!(
         establish(identity("one", "one@example.com"), &HeaderMap::new())
+            .await
+            .is_err()
+    );
+
+    // A pending login lives in the shared store: one callback, from the starting browser only.
+    let binding = oidc::random_secret();
+    let stored = format!("{:x}.nonce-value.verifier-value", Sha256::digest(&binding));
+    let pending = openobserve_oidc::PendingLogin::from_stored(&stored, &binding).unwrap();
+    oidc::browser_transactions::save_pending("state-one", &binding, &pending)
+        .await
+        .unwrap();
+    assert!(
+        oidc::browser_transactions::take_pending("state-one", "another-browser")
+            .await
+            .is_err()
+    );
+    oidc::browser_transactions::save_pending("state-two", &binding, &pending)
+        .await
+        .unwrap();
+    oidc::browser_transactions::take_pending("state-two", &binding)
+        .await
+        .unwrap();
+    assert!(
+        oidc::browser_transactions::take_pending("state-two", &binding)
             .await
             .is_err()
     );

@@ -13,12 +13,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use config::{
     oidc::Oidc,
     utils::time::{now_micros, second_micros},
 };
 use http::HeaderMap;
+use openobserve_oidc::PendingLogin;
 
 use super::transaction_cookie_name;
 
@@ -38,6 +39,24 @@ pub async fn register(binding: &str) -> Result<()> {
 }
 
 /// The public state selects the cookie. Its independent, secret value binds the browser.
+/// Keeps a login's secrets in the shared store, so its callback may reach any node.
+pub async fn save_pending(state: &str, binding: &str, pending: &PendingLogin) -> Result<()> {
+    super::session_store::save_pending(
+        &pending_key(state),
+        &pending.to_stored(binding),
+        now_micros() + second_micros(super::TRANSACTION_TTL.as_secs() as i64),
+    )
+    .await
+}
+
+/// Takes a login's secrets once; a callback from another browser is refused.
+pub async fn take_pending(state: &str, binding: &str) -> Result<PendingLogin> {
+    let stored = super::session_store::take_pending(&pending_key(state))
+        .await?
+        .context("OIDC login expired or already completed")?;
+    Ok(PendingLogin::from_stored(&stored, binding)?)
+}
+
 pub fn cookie_for_state(cfg: &Oidc, state: &str) -> Option<String> {
     valid_state(state).then(|| format!("{}-{state}", transaction_cookie_name(cfg)))
 }
@@ -52,6 +71,10 @@ pub(super) fn pending_markers(headers: &HeaderMap, cfg: &Oidc) -> Vec<String> {
     pending_cookies(headers, cfg)
         .map(|(_, binding)| marker(binding))
         .collect()
+}
+
+fn pending_key(state: &str) -> String {
+    super::compact_key("pl", state)
 }
 
 fn valid_state(state: &str) -> bool {

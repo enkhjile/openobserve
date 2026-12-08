@@ -95,6 +95,8 @@ jobs:
           gh workflow list --limit 500 --json id,path,state \
             --jq '.[] | select(.state == "active") | "\(.id) \(.path)"' |
           while read -r id file; do
+            # GitHub's own dynamic workflows (Dependabot, dependency graph) have no file to disable.
+            case "$file" in .github/workflows/*) ;; *) continue ;; esac
             case " $KEEP " in *" ${file##*/} "*) continue ;; esac
             gh run list --workflow "${file##*/}" --limit 100 --json databaseId,status \
               --jq '.[] | select(.status != "completed") | .databaseId' < /dev/null |
