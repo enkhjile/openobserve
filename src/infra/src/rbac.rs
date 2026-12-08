@@ -33,6 +33,7 @@ pub use destinations::{
 pub use folders::{authorize_folder_move, visible_folders};
 pub use openobserve_rbac::{
     Action, DestinationApproval, Engine, Grant, PolicyDocument, Resource, ResourceKind, Role,
+    STREAM_TYPES,
 };
 pub use pipelines::authorize_pipeline_permissions;
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, FromQueryResult, QueryFilter, Statement};

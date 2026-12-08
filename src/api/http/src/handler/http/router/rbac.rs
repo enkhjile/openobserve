@@ -524,7 +524,7 @@ async fn authorize_enabled(
                     .map(|(_, value)| value)
                     .ok_or_else(forbidden)?
             };
-            let resource = resource_for(parts, kind, name)?;
+            let resource = resource_for(parts, action, kind, name)?;
             rbac::authorize_user(email, org, action, resource)
                 .await
                 .map_err(|_| forbidden())?;
@@ -593,7 +593,12 @@ fn folder_type_supported(folder_type: &str) -> bool {
     matches!(folder_type, "dashboards" | "alerts" | "reports")
 }
 
-fn resource_for(parts: &Parts, kind: ResourceKind, name: &str) -> Result<Resource, Response> {
+fn resource_for(
+    parts: &Parts,
+    action: Action,
+    kind: ResourceKind,
+    name: &str,
+) -> Result<Resource, Response> {
     if kind == ResourceKind::Organization {
         return Ok(Resource::organization());
     }
@@ -614,7 +619,10 @@ fn resource_for(parts: &Parts, kind: ResourceKind, name: &str) -> Result<Resourc
         return Err(forbidden());
     }
     let stream_type = types.first().map(String::as_str).unwrap_or("logs");
-    if !matches!(stream_type, "logs" | "metrics" | "traces") {
+    // The per-stream ingest routes always write logs, whatever `type` claims.
+    if !rbac::STREAM_TYPES.contains(&stream_type)
+        || (action == Action::Ingest && stream_type != "logs")
+    {
         return Err(forbidden());
     }
     Ok(Resource::stream(stream_type, name))
