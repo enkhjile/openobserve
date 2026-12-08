@@ -22,6 +22,20 @@ Upstream workflows need runners only upstream has, so `upstream-sync.yml` disabl
 
 `vendor/rust-embed-for-web-impl` is crates.io 11.4.1 with one change in `src/embed.rs`: embedded files become byte-string literals instead of one token per byte. Without it the `web` crate needs over 20 GB of memory to compile, which breaks image builds on 16–24 GB machines. When upstream bumps `rust-embed-for-web`, copy the new release and reapply the change, or drop the copy if the release fixes it.
 
+## Editing upstream files
+
+Every edit to an upstream file can conflict at the next sync. Keep feature logic in fork-owned files, and reach it in one of two ways.
+
+- **Hook (the default).** When a feature adds behaviour to an upstream code path, the upstream file gets one to three lines that call a fork-owned module, such as `rbac` or `oidc`. A conflict at a hook shows up at the sync and is quick to resolve.
+- **Guarded copy (the exception).** When a feature needs an upstream function with a different database client, lookup key or filter, it may copy that function into a fork-owned file, but only if all three hold:
+  1. Reusing it would need a signature or visibility change in the upstream file, not a one-line call.
+  2. The function is small: tens of lines, not a handler or a flow.
+  3. A test or the compiler fails when the copy and upstream stop matching, apart from the intended difference, and Fork CI runs it on every sync. The test names the upstream function it guards.
+
+  Example: `infra::table::org_users::oidc::list_orgs_by_user_id` reads memberships from the primary by user ID, and `assert_same_orgs` in `src/core/tests/oidc_lifecycle.rs` compares it with upstream's `list_orgs_by_user`.
+
+A copy without its guard is not allowed. Never copy a handler or a flow that upstream keeps changing, such as alert notifications, report rendering or list handlers, because the copy silently misses upstream's fixes; hook into it instead. Each feature's `maintenance.md` lists the upstream files it edits and why.
+
 ## Upstream sync
 
 One-time setup: create a fine-grained personal access token for this repository only, with read and write access to Contents, Pull requests and Workflows, and store it as the Actions secret `SYNC_TOKEN`. The default `GITHUB_TOKEN` cannot push upstream's workflow changes, and pull requests it opens do not start CI.
