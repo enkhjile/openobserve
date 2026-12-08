@@ -538,6 +538,16 @@ async fn oidc_sessions_and_account_bindings_fail_closed() {
             .await
             .is_err()
     );
+    let expired = chrono::Utc::now().timestamp_micros() - 1;
+    oidc::session_store::save_pending("oidc_pl_expired", &stored, expired)
+        .await
+        .unwrap();
+    assert!(
+        oidc::session_store::take_pending("oidc_pl_expired")
+            .await
+            .unwrap()
+            .is_none()
+    );
     oidc::browser_transactions::save_pending("state-two", &binding, &pending)
         .await
         .unwrap();
