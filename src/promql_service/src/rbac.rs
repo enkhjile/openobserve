@@ -37,18 +37,7 @@ pub async fn authorize(subject: Option<&str>, org: &str, query: &str) -> Result<
     let subject = subject
         .filter(|s| !s.is_empty())
         .ok_or_else(|| denied("Metrics execution identity required"))?;
-    let resources = sources(query)?;
-    let decisions = infra::rbac::allowed_subject_resources(
-        subject,
-        org,
-        infra::rbac::Action::Query,
-        &resources,
-    )
-    .await
-    .map_err(denied)?;
-    if decisions.len() != resources.len() || !decisions.into_iter().all(|allow| allow) {
-        return Err(denied("Metrics access denied"));
-    }
+    authorize_query(infra::rbac::Subject::Id(subject), org, query).await?;
     Ok(())
 }
 
@@ -82,11 +71,8 @@ pub async fn search_subject(
     {
         return Err(denied("Metrics operation requires a scoped adapter"));
     }
-    let subject = infra::rbac::user_subject(user_email)
-        .await
-        .map_err(denied)?;
-    authorize(Some(&subject), org, &req.query).await?;
-    Ok(Some(subject))
+    let subject = infra::rbac::Subject::Email(user_email);
+    authorize_query(subject, org, &req.query).await
 }
 
 /// Query on the metric stream a PromQL scan reads, as the subject the request carried.
@@ -118,6 +104,19 @@ pub fn refuse_data() -> Result<()> {
 
 pub fn denied(message: impl std::fmt::Display) -> Error {
     infra::rbac::denied(message)
+}
+
+/// Query on every metric `query` names, as `subject`; returns the subject ID it resolved to.
+async fn authorize_query(
+    subject: infra::rbac::Subject<'_>,
+    org: &str,
+    query: &str,
+) -> Result<Option<String>> {
+    let resources = sources(query)?;
+    let action = [infra::rbac::Action::Query];
+    infra::rbac::authorize_all(subject, org, &action, &resources)
+        .await
+        .map_err(|e| denied(e.context("Metrics access denied")))
 }
 
 #[cfg(test)]

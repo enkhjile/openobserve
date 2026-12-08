@@ -13,11 +13,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+use std::sync::LazyLock;
+
 use anyhow::{Context, Result, ensure};
-use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Statement};
 use serde::Serialize;
 
-use super::{Action, Resource};
+use super::POLICY_VALUE;
 use crate::{
     db,
     table::{
@@ -25,6 +27,13 @@ use crate::{
         org_ingestion_tokens::{WRITER_TOKEN_CREATOR, is_writer_token_name},
     },
 };
+
+/// An enabled token row of the organization and its policy text, in one read.
+static TOKEN_POLICY_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT name, created_by, ({POLICY_VALUE}$2) AS policy FROM org_ingestion_tokens WHERE id = $1 AND org_id = $2 AND enabled = true"
+    )
+});
 
 #[derive(Serialize)]
 pub struct IngestionTokenSubject {
@@ -52,29 +61,31 @@ pub async fn ingestion_token_subjects(org: &str) -> Result<Vec<IngestionTokenSub
         .collect())
 }
 
-pub async fn allowed_ingestion_token_resources(
-    org_id: &str,
-    token_id: &str,
-    resources: &[Resource],
-) -> Result<Vec<bool>> {
-    ensure!(super::enabled(), "RBAC is disabled");
-    let subject = format!("org-token:{token_id}");
-    super::allowed_subject_resources(&subject, org_id, Action::Ingest, resources).await
-}
-
-pub(super) async fn validate_token_on<C: ConnectionTrait>(
+/// The token's binding to an enabled user token row of `org`, and the organization's policy text,
+/// from one statement.
+pub(super) async fn token_policy_on<C: ConnectionTrait>(
     client: &C,
     id: &str,
     org: &str,
-) -> Result<()> {
-    let row = org_ingestion_tokens::Entity::find_by_id(id)
-        .filter(org_ingestion_tokens::Column::OrgId.eq(org))
-        .filter(org_ingestion_tokens::Column::Enabled.eq(true))
-        .one(client)
+) -> Result<Option<String>> {
+    let row = client
+        .query_one(Statement::from_sql_and_values(
+            client.get_database_backend(),
+            TOKEN_POLICY_SQL.as_str(),
+            [id.into(), org.into()],
+        ))
         .await?
         .context("ingestion token authorization denied")?;
+    ensure_user_token(
+        &row.try_get::<String>("", "name")?,
+        &row.try_get::<String>("", "created_by")?,
+    )?;
+    Ok(row.try_get("", "policy")?)
+}
+
+fn ensure_user_token(name: &str, created_by: &str) -> Result<()> {
     ensure!(
-        !is_writer_token_name(&row.name) && row.created_by != WRITER_TOKEN_CREATOR,
+        !is_writer_token_name(name) && created_by != WRITER_TOKEN_CREATOR,
         "feature writer token cannot receive user policy grants"
     );
     Ok(())
@@ -86,6 +97,14 @@ mod tests {
 
     use super::*;
 
+    async fn validate_token_on(
+        db: &sea_orm::DatabaseConnection,
+        id: &str,
+        org: &str,
+    ) -> Result<()> {
+        token_policy_on(db, id, org).await.map(drop)
+    }
+
     #[tokio::test]
     async fn token_binding_rejects_disabled_cross_org_feature_and_recreated_rows() {
         let mut options = sea_orm::ConnectOptions::new("sqlite::memory:");
@@ -94,6 +113,11 @@ mod tests {
         db.execute(DbBackend::Sqlite.build(
             &Schema::new(DbBackend::Sqlite).create_table_from_entity(org_ingestion_tokens::Entity),
         ))
+        .await
+        .unwrap();
+        db.execute_unprepared(
+            "CREATE TABLE meta (module TEXT, key1 TEXT, key2 TEXT, start_dt BIGINT, value TEXT)",
+        )
         .await
         .unwrap();
         let id = "000000000000000000000000001";

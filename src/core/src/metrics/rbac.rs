@@ -47,14 +47,23 @@ pub(super) async fn authorize_batch(
             .map(|resource| resource.name)
             .collect());
     }
-    let mut names = Vec::with_capacity(resources.len());
-    for resource in resources {
-        let stream = StreamParams::new(org_id, &resource.name, StreamType::Metrics);
-        let stored =
-            infra::pipeline::execution::has_enabled_source(org_id, &resource.name, "metrics")
-                .await
-                .map_err(infra::rbac::denied)?;
-        if stored
+    let names: Vec<String> = resources
+        .into_iter()
+        .map(|resource| resource.name)
+        .collect();
+    let stored = infra::pipeline::execution::enabled_sources(org_id, &names, "metrics")
+        .await
+        .map_err(infra::rbac::denied)?;
+    refuse_pipelines(org_id, &names, &stored).await?;
+    Ok(names)
+}
+
+/// Refuses the batch when any name feeds a stored or a loaded realtime pipeline.
+async fn refuse_pipelines(org_id: &str, names: &[String], stored: &HashSet<String>) -> Result<()> {
+    for name in names {
+        let stream = StreamParams::new(org_id, name, StreamType::Metrics);
+        // The loaded pipelines are an in-memory map, so only the stored ones need a query.
+        if stored.contains(name)
             || !crate::ingestion::get_stream_executable_pipelines(&stream)
                 .await
                 .is_empty()
@@ -64,9 +73,8 @@ pub(super) async fn authorize_batch(
             )
             .into());
         }
-        names.push(resource.name);
     }
-    Ok(names)
+    Ok(())
 }
 
 fn batch_destinations(stream_name: Option<&str>, records: &[json::Value]) -> Result<Vec<Resource>> {
@@ -110,5 +118,17 @@ mod tests {
         assert_eq!(forced[0].name, format_stream_name("forced.metric".into()));
         assert!(batch_destinations(None, &[json!({"value":1})]).is_err());
         assert!(batch_destinations(None, &[json!({"__name__":42,"value":1})]).is_err());
+    }
+
+    #[tokio::test]
+    async fn metrics_batch_with_one_piped_name_is_refused_whole() {
+        let names = ["first".to_string(), "piped".to_string()];
+        let piped = HashSet::from(["piped".to_string()]);
+        let refused = refuse_pipelines("org", &names, &piped).await.unwrap_err();
+        let refused = refused.downcast::<infra::errors::Error>().unwrap();
+        assert!(infra::rbac::is_denied(&refused));
+        refuse_pipelines("org", &names, &HashSet::new())
+            .await
+            .unwrap();
     }
 }

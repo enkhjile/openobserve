@@ -18,7 +18,7 @@ use std::future::Future;
 use anyhow::{Result, bail};
 use config::meta::user::OrgIngestionPrincipal;
 
-use super::{Action, Resource, ResourceKind};
+use super::{Action, Resource, ResourceKind, Subject};
 
 tokio::task_local! {
     static CALLER: Caller;
@@ -94,9 +94,17 @@ pub fn token() -> Option<OrgIngestionPrincipal> {
 
 /// The current caller's stable policy subject; no caller denies.
 pub async fn current_subject() -> Result<String> {
-    match current() {
-        Some(Caller::Subject(subject)) => Ok(subject),
-        Some(Caller::User(email)) => super::user_subject(&email).await,
+    match policy_subject(current().as_ref())? {
+        Subject::Id(subject) => Ok(subject.to_owned()),
+        Subject::Email(email) => super::user_subject(email).await,
+    }
+}
+
+/// `caller` as a decision subject, so a check can resolve an email in its own read.
+pub fn policy_subject(caller: Option<&Caller>) -> Result<Subject<'_>> {
+    match caller {
+        Some(Caller::Subject(subject)) => Ok(Subject::Id(subject)),
+        Some(Caller::User(email)) => Ok(Subject::Email(email)),
         Some(Caller::Token(_)) | None => bail!("RBAC execution identity required"),
     }
 }
@@ -175,5 +183,25 @@ mod tests {
         let (carried, resolved) = resolved.await.unwrap();
         assert_eq!(carried.as_deref(), Some("subject-id"));
         assert_eq!(resolved.unwrap(), "subject-id");
+    }
+
+    #[test]
+    fn policy_subject_keeps_an_email_for_the_one_statement_read() {
+        let user = Caller::User("a@example.test".into());
+        let delegated = Caller::Subject("subject-id".into());
+        let token = Caller::Token(OrgIngestionPrincipal {
+            org_id: "org".into(),
+            token_id: "token".into(),
+        });
+        assert!(matches!(
+            policy_subject(Some(&user)),
+            Ok(Subject::Email("a@example.test"))
+        ));
+        assert!(matches!(
+            policy_subject(Some(&delegated)),
+            Ok(Subject::Id("subject-id"))
+        ));
+        assert!(policy_subject(Some(&token)).is_err());
+        assert!(policy_subject(None).is_err());
     }
 }

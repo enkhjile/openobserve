@@ -201,8 +201,8 @@ pub(super) async fn authorize(report: &Report) -> Result<Scope> {
         serde_json::to_value(&current)? == serde_json::to_value(report)?,
         "Report revision changed"
     );
-    infra::rbac::authorize_subject_all(
-        &context.author_subject,
+    infra::rbac::authorize_all(
+        infra::rbac::Subject::Id(&context.author_subject),
         &report.org_id,
         &[Action::Read, Action::Write],
         &[Resource::new(ResourceKind::Report, &id)],

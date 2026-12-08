@@ -111,8 +111,9 @@ pub async fn authorize_alert_destinations(
         return Ok(());
     }
     ensure!(!names.is_empty(), "delivery authorization denied");
+    let (_, engine) = super::policy_for(super::Subject::Id(subject), org).await?;
     for name in names {
-        authorized_alert_destination(subject, org, sources, name).await?;
+        approved_destination(&engine, subject, org, sources, name).await?;
     }
     Ok(())
 }
@@ -127,9 +128,7 @@ pub async fn available_alert_destinations(
         super::enabled() && !sources.is_empty(),
         "delivery authorization denied"
     );
-    super::validate_subject(subject, org).await?;
-    let policy = super::read_policy(org).await?;
-    let engine = super::cache::engine(&policy)?;
+    let (_, engine) = super::policy_for(super::Subject::Id(subject), org).await?;
     ensure!(
         engine.authorize(
             subject,
@@ -149,7 +148,7 @@ pub async fn available_alert_destinations(
         );
     }
     let mut names = std::collections::BTreeSet::new();
-    for approval in &policy.destination_approvals {
+    for approval in engine.destination_approvals() {
         if !sources
             .iter()
             .all(|source| approval.sources.contains(source))
@@ -193,10 +192,18 @@ pub async fn authorized_alert_destination_with_template(
     name: &str,
 ) -> Result<(Destination, Option<Template>)> {
     ensure!(super::enabled(), "RBAC is disabled");
-    super::validate_subject(subject, org).await?;
-    let policy = super::read_policy(org).await?;
+    let (_, engine) = super::policy_for(super::Subject::Id(subject), org).await?;
+    approved_destination(&engine, subject, org, sources, name).await
+}
+
+async fn approved_destination(
+    engine: &Engine,
+    subject: &str,
+    org: &str,
+    sources: &[Resource],
+    name: &str,
+) -> Result<(Destination, Option<Template>)> {
     ensure!(!sources.is_empty(), "delivery authorization denied");
-    let engine = super::cache::engine(&policy)?;
     for source in sources {
         ensure!(
             source.kind == ResourceKind::Stream && source.name != "*" && source.stream_type != "*",
@@ -214,8 +221,8 @@ pub async fn authorized_alert_destination_with_template(
         .context("missing destination identity")?
         .to_string();
     ensure!(
-        policy
-            .destination_approvals
+        engine
+            .destination_approvals()
             .iter()
             .any(|approval| approval_matches(approval, &id, name, &fingerprint, sources)),
         "delivery authorization denied"

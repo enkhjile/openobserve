@@ -15,7 +15,7 @@
 
 //! Organization RBAC checks of the management HTTP handlers.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 use axum::response::Response;
 use config::meta::{
@@ -26,7 +26,10 @@ use config::meta::{
 use db::folders::FolderError;
 use infra::{
     rbac::{Action, DENIED_MESSAGE, Resource, ResourceKind},
-    table::alert_composites::CompositeWithChildren,
+    table::{
+        alert_composites::CompositeWithChildren,
+        dashboards::rbac::{IDS_PER_QUERY, page, scope},
+    },
 };
 
 use crate::{
@@ -168,38 +171,34 @@ pub(crate) async fn report_move(org_id: &str, ids: &[String], dst: &str) -> Opti
     scoped.err().map(MetaHttpResponse::forbidden)
 }
 
-/// Lists dashboards and drops unreadable ones before paginating, so a page is never short.
+/// Lists the dashboards `user_id` may read; named grants narrow the query, so pages stay full.
 pub(crate) async fn list_dashboards(
     user_id: &str,
     mut params: ListDashboardsParams,
 ) -> Result<Vec<(Folder, Dashboard)>, Response> {
-    let enabled = infra::rbac::enabled();
-    let pagination = enabled.then(|| params.page_size_and_idx.take()).flatten();
-    let org_id = params.org_id.clone();
-    let dashboards = openobserve_core::dashboards::list_dashboards(user_id, params)
+    let kind = ResourceKind::Dashboard;
+    let readable = infra::rbac::readable_object_ids(user_id, &params.org_id, kind)
         .await
-        .map_err(Response::from)?;
-    if !enabled {
-        return Ok(dashboards);
-    }
-    let resource = |d: &(Folder, Dashboard)| {
-        Resource::new(
-            ResourceKind::Dashboard,
-            d.1.dashboard_id().unwrap_or_default(),
-        )
+        .map_err(|_| MetaHttpResponse::forbidden(UNAVAILABLE))?;
+    let Some(ids) = readable.map(Arc::new) else {
+        return Ok(openobserve_core::dashboards::list_dashboards(user_id, params).await?);
     };
-    let dashboards =
-        infra::rbac::retain_allowed(user_id, &org_id, Action::Read, dashboards, resource)
-            .await
-            .map_err(|_| MetaHttpResponse::forbidden(UNAVAILABLE))?;
-    let Some((size, index)) = pagination else {
-        return Ok(dashboards);
+    let keep = |dashboard: &Dashboard| dashboard.dashboard_id().is_some_and(|id| ids.contains(id));
+    let mut dashboards = if ids.is_empty() {
+        Vec::new()
+    } else if ids.len() > IDS_PER_QUERY {
+        // Too many IDs to bind: list every match, keep the readable ones, then cut the page.
+        let page_size_and_idx = params.page_size_and_idx.take();
+        let mut all = openobserve_core::dashboards::list_dashboards(user_id, params).await?;
+        all.retain(|(_, dashboard)| keep(dashboard));
+        page(all, page_size_and_idx)
+    } else {
+        let list = openobserve_core::dashboards::list_dashboards(user_id, params);
+        scope(ids.clone(), list).await?
     };
-    Ok(dashboards
-        .into_iter()
-        .skip(usize::try_from(size.saturating_mul(index)).unwrap_or(usize::MAX))
-        .take(usize::try_from(size).unwrap_or(usize::MAX))
-        .collect())
+    // Fails closed should the list ever run outside the narrowing scope.
+    dashboards.retain(|(_, dashboard)| keep(dashboard));
+    Ok(dashboards)
 }
 
 pub(crate) async fn readable_streams(
