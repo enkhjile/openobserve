@@ -550,8 +550,8 @@ async fn resolve_identity(
     Ok(binding)
 }
 
-/// An operator who changes a link re-approves it, so the binding follows. A recreated account
-/// under an unchanged link stays refused: its email may now belong to someone else.
+/// A changed link re-approves an identity whose bound account is gone, a pending reservation
+/// included. A live account keeps its binding, so a node with an older link cannot move it back.
 async fn refresh_link(
     cfg: &Oidc,
     links: &HashMap<String, AccountLink>,
@@ -560,9 +560,15 @@ async fn refresh_link(
     bytes: Bytes,
     binding: Binding,
 ) -> Result<(Bytes, Binding)> {
-    match links.get(&identity.subject) {
-        Some(link) if !binding.pending && binding.identity != *link => {}
-        _ => return Ok((bytes, binding)),
+    let relinked = links
+        .get(&identity.subject)
+        .is_some_and(|link| binding.identity != *link);
+    if !relinked
+        || db::user::oidc::get_db_user_by_id(&binding.user_id)
+            .await?
+            .is_some()
+    {
+        return Ok((bytes, binding));
     }
     let next = initial_binding(cfg, links, identity).await?;
     let next_bytes = Bytes::from(serde_json::to_vec(&next)?);

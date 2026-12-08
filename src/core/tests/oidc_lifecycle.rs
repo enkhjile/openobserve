@@ -80,6 +80,30 @@ async fn resolve_session(headers: &HeaderMap, method: &Method) -> anyhow::Result
     Ok(oidc::resolve_session_account(headers, method).await?.0)
 }
 
+async fn put_linked_binding(email: &str, user_id: &str, pending: bool) {
+    let subject = ("https://issuer.example", "linked");
+    let key = format!(
+        "/oidc/identities/{:x}",
+        Sha256::digest(serde_json::to_vec(&subject).unwrap())
+    );
+    let binding = serde_json::json!({
+        "identity": {"issuer": subject.0, "subject": subject.1, "email": email},
+        "provisioned": false,
+        "user_id": user_id,
+        "pending": pending,
+    });
+    infra::db::get_db()
+        .await
+        .put(
+            &key,
+            serde_json::to_vec(&binding).unwrap().into(),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+}
+
 async fn establish(
     identity: VerifiedIdentity,
     headers: &HeaderMap,
@@ -523,34 +547,23 @@ async fn oidc_sessions_and_account_bindings_fail_closed() {
             .is_err()
     );
 
-    // A changed link binds again; a recreated account stays refused, since its email may be reused.
+    // A relinked identity whose account is gone binds again, even from a pending reservation; a
+    // live bound account keeps its binding, so a node with an older link cannot move it back.
     let mut linked_user = user.clone();
     linked_user.email = "linked@example.com".to_string();
     db::user::add_record(linked_user.clone()).await.unwrap();
-    let subject = ("https://issuer.example", "linked");
-    let key = format!(
-        "/oidc/identities/{:x}",
-        Sha256::digest(serde_json::to_vec(&subject).unwrap())
+    put_linked_binding("old@example.com", "removed-user", true).await;
+    let (_, linked) = establish(identity("linked", "linked@example.com"), &HeaderMap::new())
+        .await
+        .unwrap();
+    put_linked_binding("old@example.com", &linked.user_id, false).await;
+    assert!(
+        establish(identity("linked", "linked@example.com"), &HeaderMap::new())
+            .await
+            .is_err()
     );
-    let stale = serde_json::json!({
-        "identity": {"issuer": subject.0, "subject": subject.1, "email": "old@example.com"},
-        "provisioned": false,
-        "user_id": "removed-user",
-        "pending": false,
-    });
-    infra::db::get_db()
-        .await
-        .put(
-            &key,
-            serde_json::to_vec(&stale).unwrap().into(),
-            false,
-            None,
-        )
-        .await
-        .unwrap();
-    establish(identity("linked", "linked@example.com"), &HeaderMap::new())
-        .await
-        .unwrap();
+    // A recreated account under an unchanged link stays refused, since its email may be reused.
+    put_linked_binding("linked@example.com", &linked.user_id, false).await;
     users::Entity::delete_many()
         .filter(users::Column::Email.eq("linked@example.com"))
         .exec(infra::db::get_orm_client_rw().await)

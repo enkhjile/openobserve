@@ -453,6 +453,13 @@ async fn revoke_subject_on<C: ConnectionTrait>(
         }
         let mut document = current.clone();
         document.grants.retain(|grant| grant.subject != subject);
+        // Without an administrator no one could manage or even decode the policy again.
+        if !has_org_admin(&document) {
+            log::warn!(
+                "[RBAC] kept the last organization administrator {subject} in {organization}"
+            );
+            return Ok(());
+        }
         document.version = current
             .version
             .checked_add(1)
@@ -512,8 +519,7 @@ async fn replace_policy_on<C: ConnectionTrait>(
     }
 
     ensure!(
-        document.grants.iter().any(|grant| grant.role == Role::Admin
-            && grant.resources.contains(&Resource::organization())),
+        has_org_admin(&document),
         "policy requires an organization administrator"
     );
     write_policy_on(client, &document, Some(current)).await?;
@@ -586,6 +592,12 @@ fn decide(
             Ok(true)
         })
         .collect()
+}
+
+fn has_org_admin(document: &PolicyDocument) -> bool {
+    document.grants.iter().any(|grant| {
+        grant.role == Role::Admin && grant.resources.contains(&Resource::organization())
+    })
 }
 
 fn decode_policy(bytes: &[u8], organization: &str) -> Result<PolicyDocument> {
@@ -930,6 +942,8 @@ mod tests {
         revoke_subject_on(&db, "uninitialized", "viewer-id")
             .await
             .unwrap();
+        revoke_subject_on(&db, "org", "root-id").await.unwrap();
+        assert_eq!(read_policy_on(&db, "org").await.unwrap(), policy);
 
         db.execute_unprepared("INSERT INTO org_users VALUES ('viewer@example.test', 'org')")
             .await
