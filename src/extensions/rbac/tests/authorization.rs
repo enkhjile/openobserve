@@ -111,6 +111,7 @@ fn role_administration_and_mutations() {
             .unwrap()
     );
     let editor = Engine::new(&policy(Role::Editor, vec![Resource::organization()])).unwrap();
+    assert!(editor.has_grants("uuid-alice") && !editor.has_grants("uuid-bob"));
     assert!(
         !editor
             .authorize("uuid-alice", "a", Action::Manage, &Resource::organization())

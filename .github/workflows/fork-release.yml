@@ -14,6 +14,9 @@ permissions:
   contents: read
   packages: write
 
+# Two releases racing on :latest could leave it on the older image.
+concurrency: fork-release
+
 jobs:
   image:
     strategy:
@@ -39,6 +42,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: refs/tags/${{ env.TAG }}
+          fetch-depth: 0
+      - name: Require a tag on main
+        run: git merge-base --is-ancestor HEAD origin/main || { echo "::error::$TAG is not on main"; exit 1; }
       # The runner died three times compiling the openobserve crate; fewer jobs and
       # smaller codegen units lower the compiler's peak memory.
       - name: Lower compile memory
@@ -70,5 +76,8 @@ jobs:
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker buildx imagetools create -t "$image:$TAG" -t "$image:latest" "$image:$TAG-amd64" "$image:$TAG-arm64"
-          echo "Published $image:$TAG and :latest for amd64 and arm64" >> "$GITHUB_STEP_SUMMARY"
+          # A manual rebuild of an old tag must not move :latest back.
+          latest=()
+          [ "$GITHUB_EVENT_NAME" = push ] && latest=(-t "$image:latest")
+          docker buildx imagetools create -t "$image:$TAG" "${latest[@]}" "$image:$TAG-amd64" "$image:$TAG-arm64"
+          echo "Published $image:$TAG ${latest[*]:+and :latest }for amd64 and arm64" >> "$GITHUB_STEP_SUMMARY"

@@ -76,18 +76,25 @@ impl Readable {
         }
     }
 
-    /// Narrows an optional ID predicate of a paginated query to the readable IDs.
-    pub(crate) fn restrict(&self, ids: Option<Vec<String>>) -> Option<Vec<String>> {
+    /// Narrows an optional ID predicate of a paginated query to the readable IDs. Returns `true`,
+    /// leaving `ids` unchanged, when that would bind too many IDs: the caller filters in memory.
+    pub(crate) fn restrict(&self, ids: &mut Option<Vec<String>>) -> bool {
         let Some(readable) = &self.0 else {
-            return ids;
+            return false;
         };
-        match ids {
-            Some(mut ids) => {
-                ids.retain(|id| readable.contains(id));
-                Some(ids)
-            }
-            None => Some(readable.iter().cloned().collect()),
+        let narrowed: Vec<String> = match ids {
+            Some(ids) => ids
+                .iter()
+                .filter(|id| readable.contains(*id))
+                .cloned()
+                .collect(),
+            None => readable.iter().cloned().collect(),
+        };
+        if narrowed.len() > IDS_PER_QUERY {
+            return true;
         }
+        *ids = Some(narrowed);
+        false
     }
 }
 
@@ -270,3 +277,31 @@ mod folders_tests;
 #[cfg(test)]
 #[path = "request/alerts/templates_rbac_tests.rs"]
 mod templates_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restrict_leaves_more_ids_than_one_statement_binds_to_the_caller() {
+        let few = Readable(Some(BTreeSet::from(["a".to_string(), "b".to_string()])));
+        let mut tagged = Some(vec!["a".to_string(), "c".to_string()]);
+        assert!(!few.restrict(&mut tagged));
+        assert_eq!(tagged, Some(vec!["a".to_string()]));
+        let mut all = None;
+        assert!(!few.restrict(&mut all));
+        assert_eq!(all.map(|ids| ids.len()), Some(2));
+
+        let many = Readable(Some((0..=IDS_PER_QUERY).map(|n| format!("a{n}")).collect()));
+        let mut unbounded = None;
+        assert!(many.restrict(&mut unbounded));
+        assert!(unbounded.is_none());
+        let mut tagged = Some(vec!["a1".to_string(), "x".to_string()]);
+        assert!(!many.restrict(&mut tagged));
+        assert_eq!(tagged, Some(vec!["a1".to_string()]));
+
+        let mut open = None;
+        assert!(!Readable(None).restrict(&mut open));
+        assert!(open.is_none());
+    }
+}

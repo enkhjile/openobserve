@@ -500,19 +500,19 @@ async fn authorize_enabled(
     }
     match rule {
         Disposition::Member => {
-            let subject = rbac::user_subject(email).await.map_err(|_| forbidden())?;
-            rbac::validate_subject(&subject, org)
+            let (subject, engine) = rbac::policy_for(rbac::Subject::Email(email), org)
                 .await
                 .map_err(|_| forbidden())?;
-            let policy = rbac::read_policy(org).await.map_err(|_| forbidden())?;
-            if !policy.grants.iter().any(|grant| grant.subject == subject) {
+            if !engine.has_grants(&subject) {
                 return Err(forbidden());
             }
         }
         Disposition::Query | Disposition::MetricsQuery => {
-            // Resolved-source checks own data access; this rejects an uninitialized org before
-            // parsing.
-            rbac::read_policy(org).await.map_err(|_| forbidden())?;
+            // Resolved-source checks own data access; this rejects a non-member or an
+            // uninitialized org before parsing.
+            rbac::policy_for(rbac::Subject::Email(email), org)
+                .await
+                .map_err(|_| forbidden())?;
         }
         Disposition::Permission(action, kind, parameter) => {
             let name = if parameter == "*" || parameter.is_empty() {

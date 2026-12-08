@@ -3390,7 +3390,7 @@ pub async fn list_alerts(
             db::alerts::alert::resolve_alert_ids_by_tags(&org_id, &requested_tags).await,
         );
     }
-    params.tag_alert_ids = readable.restrict(params.tag_alert_ids);
+    let filter_readable_in_memory = readable.restrict(&mut params.tag_alert_ids);
     #[cfg(feature = "enterprise")]
     {
         params = params.without_alert_ids(
@@ -3466,6 +3466,9 @@ pub async fn list_alerts(
         params.page_size_and_idx = page_size_and_idx
             .map(|(page_size, page_idx)| (page_idx.saturating_add(1).saturating_mul(page_size), 0));
     }
+    if filter_readable_in_memory {
+        params.page_size_and_idx = None;
+    }
 
     // Fetch regular (scheduled / realtime) alerts unless the filter is anomaly-only.
     let mut list: Vec<ListAlertsResponseBodyItem> = if !matches!(
@@ -3504,6 +3507,9 @@ pub async fn list_alerts(
                 (folder, alert, scheduled_jobs.remove(&key))
             })
             .filter_map(|item| ListAlertsResponseBodyItem::try_from(item).ok())
+            .filter(|item| {
+                !filter_readable_in_memory || readable.contains(&item.alert_id.to_string())
+            })
             .collect()
     } else {
         vec![]
@@ -3627,7 +3633,7 @@ pub async fn list_alerts(
     // Apply pagination to the combined list. Single-kind lists were already
     // paginated by the SQL query, so only re-paginate when extra kinds were
     // merged in after it.
-    let list = if merges_extra {
+    let list = if merges_extra || filter_readable_in_memory {
         if let Some((page_size, page_idx)) = page_size_and_idx {
             // Use saturating_mul to prevent u64 overflow before casting to usize.
             let start = page_idx.saturating_mul(page_size) as usize;

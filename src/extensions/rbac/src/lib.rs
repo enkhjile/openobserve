@@ -291,6 +291,11 @@ impl Engine {
         }
     }
 
+    /// Whether the policy grants `subject` anything at all.
+    pub fn has_grants(&self, subject: &str) -> bool {
+        self.subjects.contains_key(subject)
+    }
+
     /// The policy's delivery approvals, kept so a delivery check needs no policy decode.
     pub fn destination_approvals(&self) -> &[DestinationApproval] {
         &self.destination_approvals

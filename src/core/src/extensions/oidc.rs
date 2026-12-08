@@ -186,10 +186,6 @@ pub fn cross_origin_refused(error: &anyhow::Error) -> bool {
     error.is::<CrossOriginRequest>()
 }
 
-pub async fn resolve_session(headers: &HeaderMap, method: &Method) -> Result<Session> {
-    Ok(resolve_session_account(headers, method).await?.0)
-}
-
 pub async fn resolve_session_account(
     headers: &HeaderMap,
     method: &Method,
@@ -513,7 +509,15 @@ async fn resolve_identity(
             }
         }
     };
-    let mut binding: Binding = serde_json::from_slice(&bytes)?;
+    let (bytes, mut binding) = refresh_link(
+        cfg,
+        links,
+        identity,
+        &key,
+        bytes.clone(),
+        serde_json::from_slice(&bytes)?,
+    )
+    .await?;
     ensure!(
         binding.identity.issuer == identity.issuer
             && binding.identity.subject == identity.subject
@@ -544,6 +548,32 @@ async fn resolve_identity(
     }
     bound_account(&binding.user_id, &binding.identity.email).await?;
     Ok(binding)
+}
+
+/// An operator who changes a link re-approves it, so the binding follows. A recreated account
+/// under an unchanged link stays refused: its email may now belong to someone else.
+async fn refresh_link(
+    cfg: &Oidc,
+    links: &HashMap<String, AccountLink>,
+    identity: &VerifiedIdentity,
+    key: &str,
+    bytes: Bytes,
+    binding: Binding,
+) -> Result<(Bytes, Binding)> {
+    match links.get(&identity.subject) {
+        Some(link) if !binding.pending && binding.identity != *link => {}
+        _ => return Ok((bytes, binding)),
+    }
+    let next = initial_binding(cfg, links, identity).await?;
+    let next_bytes = Bytes::from(serde_json::to_vec(&next)?);
+    match swap_binding(key, Some(bytes), next_bytes.clone()).await? {
+        BindingSwap::Stored => Ok((next_bytes, next)),
+        BindingSwap::Lost(stored) => {
+            let stored = stored.context("missing OIDC binding")?;
+            let current = serde_json::from_slice(&stored)?;
+            Ok((stored, current))
+        }
+    }
 }
 
 async fn initial_binding(
