@@ -14,9 +14,6 @@ permissions:
   contents: read
   packages: write
 
-# Two releases racing on :latest could leave it on the older image.
-concurrency: fork-release
-
 jobs:
   image:
     strategy:
@@ -70,14 +67,18 @@ jobs:
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - name: Publish the multi-arch tags
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          # A manual rebuild of an old tag must not move :latest back.
+          # :latest follows the highest release on main, whatever order runs finish in or a rebuild of an old tag.
           latest=()
-          [ "$GITHUB_EVENT_NAME" = push ] && latest=(-t "$image:latest")
+          [ "$(git tag --merged origin/main --list 'v*' --sort=-v:refname | head -1)" = "$TAG" ] && latest=(-t "$image:latest")
           docker buildx imagetools create -t "$image:$TAG" "${latest[@]}" "$image:$TAG-amd64" "$image:$TAG-arm64"
           echo "Published $image:$TAG ${latest[*]:+and :latest }for amd64 and arm64" >> "$GITHUB_STEP_SUMMARY"
