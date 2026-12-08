@@ -886,4 +886,45 @@ mod tests {
         assert_eq!(current.grants.len(), 1);
         assert_eq!(current.grants[0].subject, "root-id");
     }
+
+    #[tokio::test]
+    async fn every_stream_type_is_decided_without_failing_the_listing() {
+        use config::meta::stream::ALL_STREAM_TYPES;
+
+        let db = database().await;
+        let original = bootstrap_on(&db, "root@example.test", "org").await.unwrap();
+        let mut grants = original.grants;
+        grants.push(Grant {
+            subject: "viewer-id".into(),
+            role: Role::Viewer,
+            resources: vec![
+                Resource::stream("profiles", "cpu"),
+                Resource::stream("service_graph", "edges"),
+            ],
+        });
+        replace_policy_on(&db, "root@example.test", "org", 1, grants)
+            .await
+            .unwrap();
+        let listing: Vec<_> = ALL_STREAM_TYPES
+            .iter()
+            .map(|stream_type| Resource::stream(&stream_type.to_string(), "cpu"))
+            .collect();
+        let decide = |subject| {
+            allowed_subject_resource_actions_on(&db, subject, "org", &[Action::Read], &listing)
+        };
+        assert_eq!(decide("root-id").await.unwrap(), vec![true; listing.len()]);
+        let scoped = decide("viewer-id").await.unwrap();
+        for (resource, allowed) in listing.iter().zip(scoped) {
+            assert_eq!(allowed, resource.stream_type == "profiles", "{resource:?}");
+        }
+        let graph = [
+            Resource::stream("service_graph", "edges"),
+            Resource::stream("service_graph", "other"),
+        ];
+        let allowed = |subject| {
+            allowed_subject_resource_actions_on(&db, subject, "org", &[Action::Query], &graph)
+        };
+        assert_eq!(allowed("root-id").await.unwrap(), vec![true, true]);
+        assert_eq!(allowed("viewer-id").await.unwrap(), vec![true, false]);
+    }
 }

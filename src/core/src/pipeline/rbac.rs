@@ -478,6 +478,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn rbac_refuses_writes_into_the_source_of_a_pipeline_without_a_subject() {
+        crate::ssrf_test_support::isolated(
+            concat!(
+                module_path!(),
+                "::rbac_refuses_writes_into_the_source_of_a_pipeline_without_a_subject"
+            ),
+            &[("ZO_RBAC_ENABLED", "true")],
+            || async {
+                if !crate::pipeline::tests::meta_store().await {
+                    return;
+                }
+                let source = StreamParams::new("org", "rbac_legacy_input", StreamType::Logs);
+                let mut pipeline = local();
+                pipeline.id = "rbac_legacy_pl".into();
+                pipeline.name = "rbac_legacy_pl".into();
+                pipeline.source = PipelineSource::Realtime(source.clone());
+                pipeline.nodes[0].data = NodeData::Stream(source);
+                // Saved with no caller, as a pipeline saved before RBAC was enabled.
+                crate::pipeline::db::set(&pipeline).await.unwrap();
+                let stored = infra::pipeline::execution::by_id("org", &pipeline.id).await;
+                assert_eq!(stored.unwrap().unwrap().subject, None);
+                let writer = IngestUser::OrgToken(config::meta::user::OrgIngestionPrincipal {
+                    org_id: "org".into(),
+                    token_id: "writer".into(),
+                });
+                let loaded = load("org", "rbac_legacy_input", &writer).await;
+                crate::pipeline::delete_pipeline(&pipeline.id)
+                    .await
+                    .unwrap();
+                let Err(refused) = loaded else {
+                    panic!("the write must be refused");
+                };
+                assert!(
+                    refused.to_string().contains("no scoped execution subject"),
+                    "{refused}"
+                );
+            },
+        );
+    }
+
     #[tokio::test]
     async fn internal_jobs_ingest_without_grants_and_run_no_pipelines() {
         let job = IngestUser::SystemJob(ingestion_common::SystemJobType::SelfReporting);

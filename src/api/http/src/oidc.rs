@@ -21,8 +21,10 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
+use common::meta::user::AuthTokens;
 use config::oidc::Oidc;
 use openobserve_api_common::auth::sso_identity::SSO_LOGIN_FAILED;
+use openobserve_api_management::request::status::sign_out_session;
 use openobserve_core::extensions::oidc::{self, browser_transactions};
 use serde::{Deserialize, Serialize};
 
@@ -105,7 +107,16 @@ async fn callback(headers: HeaderMap, Query(query): Query<Callback>) -> Response
             .await?
             .complete(code, state, binding)
             .await?;
-        oidc::establish(identity, &headers, &browser_transactions::marker(binding)).await
+        let marker = browser_transactions::marker(binding);
+        let (secret, session) = oidc::establish(identity, &headers, &marker).await?;
+        // Native sessions end only once sign-in succeeded; if they cannot, the new one is retired.
+        if let Err(err) = end_native_sessions(&headers).await {
+            if let Err(revoke) = oidc::revoke_issued(&secret).await {
+                log::warn!("[OIDC] could not retire the unissued session: {revoke:#}");
+            }
+            return Err(err);
+        }
+        anyhow::Ok((secret, session))
     }
     .await;
     let mut response = match result {
@@ -170,12 +181,29 @@ async fn logout(headers: HeaderMap) -> Response {
     if oidc::check_csrf(&headers, &Method::POST, &cfg.oidc.redirect_uri).is_err() {
         return no_store(StatusCode::FORBIDDEN.into_response());
     }
+    // Ended first: a failure keeps every cookie, so a retry still names the native session.
+    if let Err(err) = end_native_sessions(&headers).await {
+        log::warn!("[OIDC] sign-out could not end the native session: {err:#}");
+        return unavailable();
+    }
     let Ok(cleared) = oidc::retire_browser_session(&headers).await else {
         return unavailable();
     };
     let mut response = (StatusCode::NO_CONTENT, cleared).into_response();
     clear_native_cookies(&mut response, &cfg.oidc);
     no_store(response)
+}
+
+/// Ends on the server each native session an `auth_tokens` cookie names, as `/config/logout` does.
+async fn end_native_sessions(headers: &HeaderMap) -> anyhow::Result<()> {
+    for value in oidc::cookie_values(headers, "auth_tokens") {
+        let decoded = config::utils::base64::decode_raw(value).unwrap_or_default();
+        let tokens: AuthTokens = serde_json::from_slice(&decoded).unwrap_or_default();
+        if let Some(session_id) = tokens.session_id() {
+            sign_out_session(&tokens, session_id).await?;
+        }
+    }
+    Ok(())
 }
 
 fn set_cookie(response: &mut Response, cfg: &Oidc, name: &str, value: &str, age: i64) {
@@ -239,6 +267,72 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::NOT_FOUND);
             assert!(!response.headers().contains_key(header::SET_COOKIE));
+        }
+    }
+
+    // Enterprise builds refuse `ZO_OIDC_ENABLED` at startup, so the child could not start.
+    #[cfg(not(feature = "enterprise"))]
+    #[tokio::test]
+    async fn oidc_logout_ends_the_native_sessions_its_cookies_name() {
+        use openobserve_core::session::{SessionKind, create_login_session, get_session};
+
+        if std::env::var_os("O2_OIDC_LOGOUT_CHILD").is_none() {
+            let directory =
+                std::env::temp_dir().join(format!("oidc-logout-{}", config::ider::uuid()));
+            let test = "oidc::tests::oidc_logout_ends_the_native_sessions_its_cookies_name";
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env("O2_OIDC_LOGOUT_CHILD", "1")
+                .env("ZO_DATA_DIR", &directory)
+                .env("ZO_OIDC_ENABLED", "true")
+                .env("ZO_OIDC_CLIENT_ID", "test-client")
+                .env("ZO_OIDC_ISSUER", "https://issuer.example")
+                .env(
+                    "ZO_OIDC_REDIRECT_URI",
+                    "https://observe.example/auth/oidc/callback",
+                )
+                .status()
+                .unwrap();
+            if directory.exists() {
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+            assert!(status.success());
+            return;
+        }
+        assert!(config::get_config().oidc.enabled);
+        infra::db_init().await.unwrap();
+        infra::table::migrate().await.unwrap();
+        let email = "oidc-logout@example.com";
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/auth/oidc/logout")
+            .header(header::ORIGIN, "https://observe.example");
+        let mut sessions = Vec::new();
+        for _ in 0..2 {
+            let kind = SessionKind::Native;
+            let session = create_login_session(kind, email, None, 1, i64::MAX)
+                .await
+                .unwrap();
+            let tokens = format!(r#"{{"access_token":"session {session}","refresh_token":""}}"#);
+            let cookie = format!("auth_tokens={}", config::utils::base64::encode(&tokens));
+            request = request.header(header::COOKIE, cookie);
+            sessions.push(session);
+        }
+        let request = request.body(Body::empty()).unwrap();
+        let headers = request.headers().clone();
+        let credential = || openobserve_core::auth::extract_auth_str_from_headers(&headers);
+        assert!(!credential().await.is_empty());
+        let response = crate::handler::http::router::basic_routes()
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(
+            credential().await.is_empty(),
+            "the old cookie still signs in"
+        );
+        for session in &sessions {
+            assert!(get_session(session).await.is_none());
         }
     }
 }

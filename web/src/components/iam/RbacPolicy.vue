@@ -303,7 +303,18 @@ const kindOptions = computed(() =>
     label: t(`ossRbac.kinds.${value}`),
   })),
 );
-const streamOptions = ["logs", "metrics", "traces"].map((value) => ({ value, label: raw(value) }));
+// Every stream type the server accepts in a grant (`STREAM_TYPES` in the RBAC crate).
+const streamOptions = [
+  "logs",
+  "metrics",
+  "traces",
+  "profiles",
+  "service_graph",
+  "enrichment_tables",
+  "file_list",
+  "metadata",
+  "index",
+].map((value) => ({ value, label: raw(value) }));
 const subjectOptions = computed(() =>
   subjects.value.map((member) => ({
     value: member.subject,

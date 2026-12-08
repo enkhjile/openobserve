@@ -1833,7 +1833,7 @@ async fn refresh_session(cookie: String, mut audit_message: AuditMessage) -> Res
 
 /// Ends a signed-out session and every refresh of it; a sign-in not yet ended first stops its
 /// login's assistant turns.
-async fn sign_out_session(tokens: &AuthTokens, session_id: &str) -> anyhow::Result<bool> {
+pub async fn sign_out_session(tokens: &AuthTokens, session_id: &str) -> anyhow::Result<bool> {
     #[cfg(feature = "enterprise")]
     if let Some(login) = crate::request::ai::chats::cookie_login(tokens, true)
         && !matches!(

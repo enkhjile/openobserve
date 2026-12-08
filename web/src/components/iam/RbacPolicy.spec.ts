@@ -180,6 +180,11 @@ describe("organization RBAC panel", () => {
     vi.mocked(rbac.save).mockResolvedValue({ data: initial } as never);
     const wrapper = render();
     await flushPromises();
+    const streamTypes = wrapper
+      .findComponent('[data-test="iam-rbac-stream-type"]')
+      .props("options")
+      .map((option: { value: string }) => option.value);
+    expect(streamTypes).toEqual(expect.arrayContaining(["profiles", "service_graph"]));
     wrapper
       .findComponent('[data-test="iam-rbac-member"]')
       .vm.$emit("update:modelValue", "member-id");

@@ -161,7 +161,11 @@ pub(crate) async fn dashboard_move(org_id: &str, ids: &[String], dst: &str) -> O
 }
 
 pub(crate) async fn report_move(org_id: &str, ids: &[String], dst: &str) -> Option<Response> {
-    folder_move(org_id, FolderType::Reports, ids, dst).await
+    if let Some(denied) = folder_move(org_id, FolderType::Reports, ids, dst).await {
+        return Some(denied);
+    }
+    let scoped = openobserve_core::dashboards::reports::scoped::check_move(org_id, ids).await;
+    scoped.err().map(MetaHttpResponse::forbidden)
 }
 
 /// Lists dashboards and drops unreadable ones before paginating, so a page is never short.
@@ -264,6 +268,9 @@ mod alert_requests_tests;
 #[cfg(test)]
 #[path = "request/folders_rbac_tests.rs"]
 mod folders_tests;
+#[cfg(test)]
+#[path = "request/dashboards/reports_rbac_tests.rs"]
+mod reports_tests;
 #[cfg(test)]
 #[path = "request/alerts/templates_rbac_tests.rs"]
 mod templates_tests;

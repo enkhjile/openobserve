@@ -90,6 +90,22 @@ pub async fn bind_update(
         .map_err(|_| UNSUPPORTED)
 }
 
+/// Refuses a folder move of any scoped report, whose context pins the folder it was bound in.
+pub async fn check_move(org: &str, report_ids: &[String]) -> std::result::Result<(), &'static str> {
+    if !infra::rbac::enabled() {
+        return Ok(());
+    }
+    for report_id in report_ids {
+        let (_, report) = super::get_by_id(org, report_id)
+            .await
+            .map_err(|_| "Report authorization denied")?;
+        if report.execution_context.is_some() {
+            return Err("Scoped report moves are unsupported");
+        }
+    }
+    Ok(())
+}
+
 pub async fn bind(report: &mut Report, email: &str, folder: &str) -> Result<()> {
     if !infra::rbac::enabled() {
         return Ok(());
