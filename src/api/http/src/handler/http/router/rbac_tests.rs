@@ -339,13 +339,40 @@ fn stream_type_ambiguity_and_noncanonical_names_deny() {
         .body(Body::empty())
         .unwrap()
         .into_parts();
-    assert!(resource_for(&parts, ResourceKind::Stream, "logs").is_err());
+    assert!(resource_for(&parts, Action::Read, ResourceKind::Stream, "logs").is_err());
     let (parts, _) = Request::builder()
         .uri("/api/org/streams/logs?type=unknown")
         .body(Body::empty())
         .unwrap()
         .into_parts();
-    assert!(resource_for(&parts, ResourceKind::Stream, "logs").is_err());
+    assert!(resource_for(&parts, Action::Read, ResourceKind::Stream, "logs").is_err());
+}
+
+#[test]
+fn every_stream_type_reaches_the_policy_except_on_log_ingest_routes() {
+    let parts = |query: &str| {
+        Request::builder()
+            .uri(format!("/api/org/streams/cpu?{query}"))
+            .body(Body::empty())
+            .unwrap()
+            .into_parts()
+            .0
+    };
+    for stream_type in rbac::STREAM_TYPES {
+        let resource = resource_for(
+            &parts(&format!("type={stream_type}")),
+            Action::Read,
+            ResourceKind::Stream,
+            "cpu",
+        )
+        .unwrap();
+        assert_eq!(resource, Resource::stream(stream_type, "cpu"));
+    }
+    for query in ["type=metrics", "type=profiles", "type=LOGS", "type=enrich"] {
+        assert!(resource_for(&parts(query), Action::Ingest, ResourceKind::Stream, "cpu").is_err());
+    }
+    let logs = resource_for(&parts(""), Action::Ingest, ResourceKind::Stream, "cpu").unwrap();
+    assert_eq!(logs, Resource::stream("logs", "cpu"));
 }
 
 #[tokio::test]
