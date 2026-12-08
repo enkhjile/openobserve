@@ -1035,9 +1035,7 @@ mod tests {
                 (0..half).map(|i| (format!("{p}{i}"), 1.into())).collect();
             json::json!({"event": fields, "index": "hec_write_fails"}).to_string()
         };
-        // casbin pulls in smartstring, whose `Add<SmartString> for String` leaves `+ &String`
-        // ambiguous.
-        let body = Bytes::from(event("a") + event("b").as_str());
+        let body = Bytes::from(event("a") + &event("b"));
         let resp = ingest(0, "test_org_id", body, "a@a.com").await.unwrap();
         assert_eq!(
             (resp.code, resp.text.as_str()),

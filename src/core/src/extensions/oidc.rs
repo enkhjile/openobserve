@@ -148,6 +148,13 @@ pub fn unique_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'
     Ok(found)
 }
 
+/// Every value the request sends for cookie `name`, including duplicates.
+pub fn cookie_values<'a>(headers: &'a HeaderMap, name: &'a str) -> impl Iterator<Item = &'a str> {
+    cookie_pairs(headers)
+        .filter(move |(key, _)| *key == name.as_bytes())
+        .filter_map(|(_, value)| std::str::from_utf8(value).ok())
+}
+
 pub fn has_session_cookie(headers: &HeaderMap) -> bool {
     let cfg = config::get_config();
     cfg.oidc.enabled && !matches!(unique_cookie(headers, cookie_name(&cfg.oidc)), Ok(None))
@@ -275,6 +282,11 @@ pub async fn revoke(headers: &HeaderMap) -> Result<()> {
     let current = unique_cookie(headers, cookie_name(&cfg.oidc))?.map(session_key);
     let markers = browser_transactions::pending_markers(headers, &cfg.oidc);
     session_store::revoke(markers, current).await
+}
+
+/// Revokes the session that `establish` issued under `secret`.
+pub async fn revoke_issued(secret: &str) -> Result<()> {
+    session_store::revoke(Vec::new(), Some(session_key(secret))).await
 }
 
 /// Revokes the browser's OIDC session before a native login and returns the cookies that clear it.

@@ -29,7 +29,7 @@ pub use destinations::{
 pub use folders::{authorize_folder_move, visible_folders};
 use openobserve_rbac::Engine;
 pub use openobserve_rbac::{
-    Action, DestinationApproval, Grant, PolicyDocument, Resource, ResourceKind, Role,
+    Action, DestinationApproval, Grant, PolicyDocument, Resource, ResourceKind, Role, STREAM_TYPES,
 };
 pub use pipelines::authorize_pipeline_permissions;
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, FromQueryResult, QueryFilter, Statement};
@@ -232,7 +232,7 @@ pub async fn readable_subject_object_ids(
     }
     validate_subject(subject, organization).await?;
     let document = read_policy(organization).await?;
-    let engine = cache::engine(&document).await?;
+    let engine = cache::engine(&document)?;
     if engine.authorize(
         subject,
         organization,
@@ -407,7 +407,7 @@ async fn allowed_subject_resource_actions_on<C: ConnectionTrait>(
     ensure!(!actions.is_empty(), "RBAC decision needs an action");
     validate_subject_on(client, subject, organization).await?;
     let document = read_policy_on(client, organization).await?;
-    let engine = cache::engine(&document).await?;
+    let engine = cache::engine(&document)?;
     resources
         .iter()
         .map(|resource| {
@@ -455,7 +455,7 @@ async fn replace_policy_on<C: ConnectionTrait>(
         "RBAC policy version conflict"
     );
     ensure!(
-        Engine::new(&current).await?.authorize(
+        Engine::new(&current)?.authorize(
             &subject,
             organization,
             Action::Manage,
@@ -472,7 +472,7 @@ async fn replace_policy_on<C: ConnectionTrait>(
         organization: organization.into(),
         grants,
     };
-    Engine::new(&document).await?;
+    document.validate()?;
     for grant in &document.grants {
         validate_subject_on(client, &grant.subject, organization).await?;
     }
@@ -519,7 +519,7 @@ async fn bootstrap_on<C: ConnectionTrait>(
             resources: vec![Resource::organization()],
         }],
     };
-    Engine::new(&document).await?;
+    document.validate()?;
     write_policy_on(client, &document, None).await?;
     Ok(document)
 }
@@ -765,7 +765,6 @@ mod tests {
             .retain(|grant| grant.subject != "root-id");
         assert!(
             !Engine::new(&without_root_grant)
-                .await
                 .unwrap()
                 .authorize(
                     "root-id",
@@ -820,7 +819,6 @@ mod tests {
         let before = read_policy_on(&db, "org").await.unwrap();
         assert!(
             Engine::new(&before)
-                .await
                 .unwrap()
                 .authorize(
                     "viewer-id",
@@ -836,7 +834,6 @@ mod tests {
         let after = read_policy_on(&db, "org").await.unwrap();
         assert!(
             !Engine::new(&after)
-                .await
                 .unwrap()
                 .authorize(
                     "viewer-id",
@@ -885,5 +882,69 @@ mod tests {
         assert_eq!(current.version, 3);
         assert_eq!(current.grants.len(), 1);
         assert_eq!(current.grants[0].subject, "root-id");
+    }
+
+    #[tokio::test]
+    async fn every_stream_type_is_decided_without_failing_the_listing() {
+        use config::meta::stream::{ALL_STREAM_TYPES, StreamType};
+
+        let db = database().await;
+        let original = bootstrap_on(&db, "root@example.test", "org").await.unwrap();
+        let mut grants = original.grants;
+        grants.push(Grant {
+            subject: "viewer-id".into(),
+            role: Role::Viewer,
+            resources: vec![
+                Resource::stream("profiles", "cpu"),
+                Resource::stream("service_graph", "edges"),
+            ],
+        });
+        replace_policy_on(&db, "root@example.test", "org", 1, grants)
+            .await
+            .unwrap();
+        let listing: Vec<_> = ALL_STREAM_TYPES
+            .iter()
+            .map(|stream_type| match stream_type {
+                // Exhaustive, so a new upstream stream type fails to build until RBAC accepts it.
+                StreamType::Logs
+                | StreamType::Metrics
+                | StreamType::Traces
+                | StreamType::Profiles
+                | StreamType::ServiceGraph
+                | StreamType::EnrichmentTables
+                | StreamType::Filelist
+                | StreamType::Metadata
+                | StreamType::Index => Resource::stream(&stream_type.to_string(), "cpu"),
+            })
+            .collect();
+        assert_eq!(
+            allowed_subject_resource_actions_on(&db, "root-id", "org", &[Action::Read], &listing)
+                .await
+                .unwrap(),
+            vec![true; listing.len()]
+        );
+        let scoped =
+            allowed_subject_resource_actions_on(&db, "viewer-id", "org", &[Action::Read], &listing)
+                .await
+                .unwrap();
+        for (resource, allowed) in listing.iter().zip(scoped) {
+            assert_eq!(allowed, resource.stream_type == "profiles", "{resource:?}");
+        }
+        let graph = [
+            Resource::stream("service_graph", "edges"),
+            Resource::stream("service_graph", "other"),
+        ];
+        assert_eq!(
+            allowed_subject_resource_actions_on(&db, "root-id", "org", &[Action::Query], &graph)
+                .await
+                .unwrap(),
+            vec![true, true]
+        );
+        assert_eq!(
+            allowed_subject_resource_actions_on(&db, "viewer-id", "org", &[Action::Query], &graph)
+                .await
+                .unwrap(),
+            vec![true, false]
+        );
     }
 }

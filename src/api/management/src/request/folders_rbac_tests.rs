@@ -21,6 +21,7 @@ use axum::{
     http::{Request, StatusCode},
     routing::{get, patch, post},
 };
+use config::meta::dashboards::reports::{Report, ReportExecutionContext};
 use infra::rbac::{Grant, Resource, ResourceKind, Role};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -31,7 +32,7 @@ const EDITOR: &str = "editor@folders.test";
 
 fn app() -> Router {
     use crate::request::{
-        dashboards::{create_dashboard, move_dashboards},
+        dashboards::{create_dashboard, move_dashboards, reports::move_reports},
         folders::{create_folder, get_folder, get_folder_by_name, list_folders},
     };
     Router::new()
@@ -49,18 +50,23 @@ fn app() -> Router {
         )
         .route("/{org_id}/dashboards", post(create_dashboard))
         .route("/{org_id}/dashboards/move", patch(move_dashboards))
+        .route("/v2/{org_id}/reports/move", patch(move_reports))
 }
 
 async fn call(method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+    call_as(EDITOR, method, uri, body).await
+}
+
+async fn call_as(user: &str, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
     let request = Request::builder()
         .method(method)
         .uri(uri)
         .header("content-type", "application/json")
-        .header("user_id", EDITOR)
+        .header("user_id", user)
         .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
         .unwrap();
     let response = infra::rbac::caller::scope(
-        infra::rbac::caller::Caller::User(EDITOR.into()),
+        infra::rbac::caller::Caller::User(user.into()),
         app().oneshot(request),
     )
     .await
@@ -163,22 +169,73 @@ async fn fixture() {
     infra::rbac::bootstrap(ROOT, ORG).await.unwrap();
 }
 
+/// A report stored straight in `default`, so the test needs no renderer.
+async fn report(name: &str, scoped: bool) -> String {
+    let board: config::meta::dashboards::v8::Dashboard = serde_json::from_value(json!({
+        "version": 8, "title": name, "description": "", "owner": ROOT,
+        "tabs": [{"tabId": "main", "name": "Main", "panels": []}]
+    }))
+    .unwrap();
+    let board = openobserve_core::dashboards::create_dashboard(ORG, "default", board.into())
+        .await
+        .unwrap();
+    let dashboard = json!({
+        "dashboard": board.dashboard_id().unwrap(), "folder": "default", "tabs": ["main"]
+    });
+    let report = Report {
+        name: name.into(),
+        org_id: ORG.into(),
+        dashboards: vec![serde_json::from_value(dashboard).unwrap()],
+        execution_context: scoped.then(|| ReportExecutionContext {
+            author_subject: "author".into(),
+            renderer_subject: "renderer".into(),
+            folder_id: "default".into(),
+            destination_names: vec![],
+        }),
+        ..Default::default()
+    };
+    let conn = infra::db::get_orm_client_rw().await;
+    db::dashboards::reports::create_without_updating_trigger(conn, "default", report)
+        .await
+        .unwrap()
+}
+
+async fn report_folder(report_id: &str) -> String {
+    let (folder, _) = openobserve_core::dashboards::reports::get_by_id(ORG, report_id)
+        .await
+        .unwrap();
+    folder.folder_id
+}
+
+/// In the parent, reruns `test` alone in a child with RBAC on and a fresh data directory, then
+/// returns true; inside that child it returns false so the test body runs.
+fn ran_in_child(test: &str) -> bool {
+    if std::env::var_os("O2_FOLDERS_RBAC_CHILD").is_some() {
+        return false;
+    }
+    let directory = std::env::temp_dir().join(format!("folders-rbac-{}", config::ider::uuid()));
+    let module = module_path!().split_once("::").unwrap().1;
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("{module}::{test}"), "--nocapture"])
+        .env("O2_FOLDERS_RBAC_CHILD", "1")
+        .env("ZO_RBAC_ENABLED", "true")
+        .env("ZO_DATA_DIR", &directory)
+        .output()
+        .unwrap();
+    if directory.exists() {
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}"
+    );
+    true
+}
+
 #[tokio::test]
 async fn rbac_folders_show_only_folders_with_readable_objects() {
-    if std::env::var_os("O2_FOLDERS_RBAC_CHILD").is_none() {
-        let directory = std::env::temp_dir().join(format!("folders-rbac-{}", config::ider::uuid()));
-        let test = "rbac::folders_tests::rbac_folders_show_only_folders_with_readable_objects";
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test, "--nocapture"])
-            .env("O2_FOLDERS_RBAC_CHILD", "1")
-            .env("ZO_RBAC_ENABLED", "true")
-            .env("ZO_DATA_DIR", &directory)
-            .status()
-            .unwrap();
-        if directory.exists() {
-            std::fs::remove_dir_all(directory).unwrap();
-        }
-        assert!(status.success());
+    if ran_in_child("rbac_folders_show_only_folders_with_readable_objects") {
         return;
     }
     fixture().await;
@@ -250,4 +307,44 @@ async fn rbac_folders_show_only_folders_with_readable_objects() {
             .await
             .is_superset(&BTreeSet::from([team_a, team_b, team_c]))
     );
+}
+
+#[tokio::test]
+async fn rbac_refuses_moving_a_scoped_report_out_of_its_folder() {
+    if ran_in_child("rbac_refuses_moving_a_scoped_report_out_of_its_folder") {
+        return;
+    }
+    fixture().await;
+    let (scoped, plain) = (report("scoped", true).await, report("plain", false).await);
+    let body = json!({"name": "elsewhere", "description": ""});
+    let uri = format!("/v2/{ORG}/folders/reports");
+    let (status, created) = call_as(ROOT, "POST", &uri, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let destination = created["folderId"].as_str().unwrap().to_owned();
+    let mv = |ids: Vec<&String>| {
+        let body = json!({"report_ids": ids, "dst_folder_id": destination});
+        async move {
+            call_as(
+                ROOT,
+                "PATCH",
+                &format!("/v2/{ORG}/reports/move"),
+                Some(body),
+            )
+            .await
+        }
+    };
+
+    let (status, refused) = mv(vec![&scoped]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["message"], "Scoped report moves are unsupported");
+    assert_eq!(report_folder(&scoped).await, "default");
+    assert_eq!(mv(vec![&plain, &scoped]).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        report_folder(&plain).await,
+        "default",
+        "a refused batch moves nothing"
+    );
+
+    assert_eq!(mv(vec![&plain]).await.0, StatusCode::OK);
+    assert_eq!(report_folder(&plain).await, destination);
 }

@@ -28,7 +28,7 @@ pub async fn authorize_pipeline_permissions(
         }
     }
     let document = super::read_policy(org).await?;
-    let engine = super::cache::engine(&document).await?;
+    let engine = super::cache::engine(&document)?;
     for (subject, action, resource) in permissions {
         ensure!(
             engine.authorize(subject, org, *action, resource)?,
