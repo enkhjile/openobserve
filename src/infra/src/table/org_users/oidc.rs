@@ -29,7 +29,6 @@ use crate::{
     },
 };
 
-/// Compare the canonical foreign key exactly so the (email, org_id) index serves session checks.
 /// Where OIDC session checks read: SQLite's WAL readers see every commit without queueing on the
 /// single writer, while a PostgreSQL replica could lag a revocation.
 pub async fn session_reader() -> &'static DatabaseConnection {
@@ -39,6 +38,7 @@ pub async fn session_reader() -> &'static DatabaseConnection {
     }
 }
 
+/// Compare the canonical foreign key exactly so the (email, org_id) index serves session checks.
 pub async fn list_orgs_by_user_id(id: &str) -> Result<Vec<UserOrgExpandedRecord>, errors::Error> {
     let email = Query::select()
         .column(users::Column::Email)
