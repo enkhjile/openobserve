@@ -41,7 +41,7 @@ An identity is approved in one of two ways:
   A matching email alone never links an account; another issuer or subject is another identity.
 - **Provisioning.** With `ZO_OIDC_PROVISIONING_ENABLED=true`, a new identity with a verified email gets a new account with an unusable password and no organization membership. It is refused if the email already belongs to an account. Administrators assign memberships as usual.
 
-The first login binds the identity to the account's internal user ID. Deleting and recreating a user with the same email, or pointing the link at another account, ends access through that binding. Removing a link, or turning provisioning off, withdraws approval at the next restart; accounts and their data stay. Don't use the emergency root for routine work.
+The first login binds the identity to the account's internal user ID. Deleting and recreating a user with the same email ends access through that binding, because the email may now belong to someone else. To move an identity to another account, delete the account it was bound to and change the link's email; the next login binds to the account with the new email. A bound account that still exists keeps its binding, so nodes still on an older link cannot move it back. Removing a link, or turning provisioning off, withdraws approval at the next restart; accounts and their data stay. Don't use the emergency root for routine work.
 
 ## Sessions and logout
 

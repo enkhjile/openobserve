@@ -76,6 +76,34 @@ async fn assert_same_orgs(user_id: &str, email: &str) {
     assert_eq!(format!("{copy:?}"), format!("{upstream:?}"));
 }
 
+async fn resolve_session(headers: &HeaderMap, method: &Method) -> anyhow::Result<oidc::Session> {
+    Ok(oidc::resolve_session_account(headers, method).await?.0)
+}
+
+async fn put_linked_binding(email: &str, user_id: &str, pending: bool) {
+    let subject = ("https://issuer.example", "linked");
+    let key = format!(
+        "/oidc/identities/{:x}",
+        Sha256::digest(serde_json::to_vec(&subject).unwrap())
+    );
+    let binding = serde_json::json!({
+        "identity": {"issuer": subject.0, "subject": subject.1, "email": email},
+        "provisioned": false,
+        "user_id": user_id,
+        "pending": pending,
+    });
+    infra::db::get_db()
+        .await
+        .put(
+            &key,
+            serde_json::to_vec(&binding).unwrap().into(),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+}
+
 async fn establish(
     identity: VerifiedIdentity,
     headers: &HeaderMap,
@@ -160,7 +188,7 @@ async fn oidc_sessions_and_account_bindings_fail_closed() {
     assert!(first.expires_at >= chrono::Utc::now().timestamp() + 3500);
     let headers = cookie(&secret);
     assert_eq!(
-        oidc::resolve_session(&headers, &Method::GET)
+        resolve_session(&headers, &Method::GET)
             .await
             .unwrap()
             .user_id,
@@ -215,18 +243,15 @@ async fn oidc_sessions_and_account_bindings_fail_closed() {
     );
     let mut bad = cookie(&secret);
     bad.insert(header::ORIGIN, "https://evil.example".parse().unwrap());
-    let error = oidc::resolve_session(&bad, &Method::POST)
-        .await
-        .err()
-        .unwrap();
+    let error = resolve_session(&bad, &Method::POST).await.err().unwrap();
     assert!(oidc::cross_origin_refused(&error) && !oidc::session_unavailable(&error));
-    assert!(oidc::resolve_session(&bad, &Method::GET).await.is_ok());
+    assert!(resolve_session(&bad, &Method::GET).await.is_ok());
     let mut bad = cookie(&secret);
     bad.append(
         header::COOKIE,
         format!("__Host-o2_oidc={secret}").parse().unwrap(),
     );
-    assert!(oidc::resolve_session(&bad, &Method::GET).await.is_err());
+    assert!(resolve_session(&bad, &Method::GET).await.is_err());
 
     let connection = infra::db::get_orm_client_rw().await;
     connection
@@ -242,13 +267,13 @@ async fn oidc_sessions_and_account_bindings_fail_closed() {
         .await
         .unwrap();
     assert!(result.is_err());
-    assert!(oidc::resolve_session(&headers, &Method::GET).await.is_ok());
+    assert!(resolve_session(&headers, &Method::GET).await.is_ok());
 
     let (rotated, _) = establish(identity("one", "one@example.com"), &headers)
         .await
         .unwrap();
     assert_ne!(secret, rotated);
-    assert!(oidc::resolve_session(&headers, &Method::GET).await.is_err());
+    assert!(resolve_session(&headers, &Method::GET).await.is_err());
     let headers = cookie(&rotated);
     oidc::revoke(&headers).await.unwrap();
     let revoked_key = compact_session_key(&rotated);
@@ -258,7 +283,7 @@ async fn oidc_sessions_and_account_bindings_fail_closed() {
         revoked_key,
         (chrono::Utc::now().timestamp() + 3600) * 1_000_000,
     );
-    assert!(oidc::resolve_session(&headers, &Method::GET).await.is_err());
+    assert!(resolve_session(&headers, &Method::GET).await.is_err());
     let mut expired = identity("one", "one@example.com");
     expired.expires_at = chrono::Utc::now().timestamp() - 1;
     assert!(establish(expired, &HeaderMap::new()).await.is_err());
@@ -279,7 +304,7 @@ async fn oidc_sessions_and_account_bindings_fail_closed() {
     .await
     .unwrap();
     assert!(
-        oidc::resolve_session(&cookie(&abandoned), &Method::GET)
+        resolve_session(&cookie(&abandoned), &Method::GET)
             .await
             .is_err()
     );
@@ -297,11 +322,7 @@ async fn oidc_sessions_and_account_bindings_fail_closed() {
     .await
     .unwrap();
     let legacy_headers = cookie(&legacy_secret);
-    assert!(
-        oidc::resolve_session(&legacy_headers, &Method::GET)
-            .await
-            .is_ok()
-    );
+    assert!(resolve_session(&legacy_headers, &Method::GET).await.is_ok());
     oidc::revoke(&legacy_headers).await.unwrap();
     assert!(
         infra::table::sessions::get(&legacy_key)
@@ -319,12 +340,12 @@ async fn oidc_sessions_and_account_bindings_fail_closed() {
     )
     .await
     .unwrap();
-    let error = oidc::resolve_session(&cookie("broken"), &Method::GET)
+    let error = resolve_session(&cookie("broken"), &Method::GET)
         .await
         .err()
         .unwrap();
     assert!(oidc::session_unavailable(&error));
-    let error = oidc::resolve_session(&cookie("absent"), &Method::GET)
+    let error = resolve_session(&cookie("absent"), &Method::GET)
         .await
         .err()
         .unwrap();
@@ -353,7 +374,7 @@ async fn oidc_sessions_and_account_bindings_fail_closed() {
         let ((first_secret, first), (second_secret, second)) = (first.unwrap(), second.unwrap());
         assert_eq!(first.user_id, second.user_id);
         for secret in [first_secret, second_secret] {
-            let resolved = oidc::resolve_session(&cookie(&secret), &Method::GET).await;
+            let resolved = resolve_session(&cookie(&secret), &Method::GET).await;
             assert_eq!(resolved.unwrap().user_id, first.user_id);
         }
         assert_eq!(users_with_email(&email).await, 1);
@@ -440,7 +461,7 @@ async fn oidc_sessions_and_account_bindings_fail_closed() {
         .await
         .unwrap();
     assert!(
-        oidc::resolve_session(&cookie(&successor), &Method::GET)
+        resolve_session(&cookie(&successor), &Method::GET)
             .await
             .is_ok()
     );
@@ -453,7 +474,7 @@ async fn oidc_sessions_and_account_bindings_fail_closed() {
     // Logout carries the old session and transaction cookies captured before callback publication.
     oidc::revoke(&logout_headers).await.unwrap();
     assert!(
-        oidc::resolve_session(&cookie(&successor), &Method::GET)
+        resolve_session(&cookie(&successor), &Method::GET)
             .await
             .is_err()
     );
@@ -503,7 +524,7 @@ async fn oidc_sessions_and_account_bindings_fail_closed() {
         .is_err()
     );
     assert!(
-        oidc::resolve_session(&cookie(&secret), &Method::GET)
+        resolve_session(&cookie(&secret), &Method::GET)
             .await
             .is_ok()
     );
@@ -514,14 +535,43 @@ async fn oidc_sessions_and_account_bindings_fail_closed() {
         .exec(infra::db::get_orm_client_rw().await)
         .await
         .unwrap();
-    db::user::add_record(user).await.unwrap();
+    db::user::add_record(user.clone()).await.unwrap();
     assert!(
-        oidc::resolve_session(&cookie(&secret), &Method::GET)
+        resolve_session(&cookie(&secret), &Method::GET)
             .await
             .is_err()
     );
     assert!(
         establish(identity("one", "one@example.com"), &HeaderMap::new())
+            .await
+            .is_err()
+    );
+
+    // A relinked identity whose account is gone binds again, even from a pending reservation; a
+    // live bound account keeps its binding, so a node with an older link cannot move it back.
+    let mut linked_user = user.clone();
+    linked_user.email = "linked@example.com".to_string();
+    db::user::add_record(linked_user.clone()).await.unwrap();
+    put_linked_binding("old@example.com", "removed-user", true).await;
+    let (_, linked) = establish(identity("linked", "linked@example.com"), &HeaderMap::new())
+        .await
+        .unwrap();
+    put_linked_binding("old@example.com", &linked.user_id, false).await;
+    assert!(
+        establish(identity("linked", "linked@example.com"), &HeaderMap::new())
+            .await
+            .is_err()
+    );
+    // A recreated account under an unchanged link stays refused, since its email may be reused.
+    put_linked_binding("linked@example.com", &linked.user_id, false).await;
+    users::Entity::delete_many()
+        .filter(users::Column::Email.eq("linked@example.com"))
+        .exec(infra::db::get_orm_client_rw().await)
+        .await
+        .unwrap();
+    db::user::add_record(linked_user).await.unwrap();
+    assert!(
+        establish(identity("linked", "linked@example.com"), &HeaderMap::new())
             .await
             .is_err()
     );

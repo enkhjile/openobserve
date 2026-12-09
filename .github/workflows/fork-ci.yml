@@ -48,7 +48,7 @@ jobs:
             *) all ;;
           esac
           files=$(git diff --name-only "$base" HEAD) || all
-          rust='^(src/|config/|vendor/|\.cargo/|\.config/|Cargo\.(toml|lock)$|build\.rs$|rust-toolchain\.toml$|rustfmt\.toml$|clippy\.toml$|coverage\.sh$|\.github/actions/github-auth/)'
+          rust='^(src/|docs/rbac/endpoints\.md$|config/|vendor/|\.cargo/|\.config/|Cargo\.(toml|lock)$|build\.rs$|rust-toolchain\.toml$|rustfmt\.toml$|clippy\.toml$|coverage\.sh$|\.github/actions/github-auth/)'
           self='^\.github/workflows/fork-ci\.yml$'
           has() { grep -qE "$1" <<<"$files"; }
           # Rust tests read a few web files with include_str!, so those count as Rust inputs too.
