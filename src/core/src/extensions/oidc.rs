@@ -196,7 +196,7 @@ pub async fn resolve_session_account(
     let secret = unique_cookie(headers, cookie_name(&cfg.oidc))?.context("no OIDC session")?;
     // A cache miss racing logout must never revive a revoked session from cache.
     let stored = infra::table::entity::sessions::Entity::find_by_id(session_key(secret))
-        .one(infra::db::get_orm_client_rw().await)
+        .one(infra::table::org_users::oidc::session_reader().await)
         .await
         .context(SessionUnavailable)?
         .context("missing OIDC session")?;

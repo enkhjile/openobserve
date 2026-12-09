@@ -14,13 +14,12 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use config::meta::user::DBUser;
-use infra::db;
 
-/// Read the immutable account and its current memberships from the writer for session validation.
+/// Read the immutable account and its current memberships, fresh, for session validation.
 pub async fn get_db_user_by_id(id: &str) -> anyhow::Result<Option<DBUser>> {
     use sea_orm::EntityTrait;
 
-    let client = db::get_orm_client_rw().await;
+    let client = infra::table::org_users::oidc::session_reader().await;
     let Some(user) = infra::table::entity::users::Entity::find_by_id(id.to_owned())
         .one(client)
         .await?

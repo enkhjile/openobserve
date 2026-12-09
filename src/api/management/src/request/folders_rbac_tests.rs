@@ -226,6 +226,7 @@ fn ran_in_child(test: &str) -> bool {
         .args(["--exact", &format!("{module}::{test}"), "--nocapture"])
         .env("O2_FOLDERS_RBAC_CHILD", "1")
         .env("ZO_RBAC_ENABLED", "true")
+        .env("ZO_META_STORE", "sqlite")
         .env("ZO_DATA_DIR", &directory)
         .output()
         .unwrap();
@@ -351,6 +352,19 @@ async fn rbac_refuses_moving_a_scoped_report_out_of_its_folder() {
         "default",
         "a refused batch moves nothing"
     );
+    // The core hook refuses on its own, for callers that skip the handler's check.
+    use openobserve_core::dashboards::reports::{self, ReportError, SendReportError};
+    let moved = reports::move_to_folder(ORG, std::slice::from_ref(&scoped), &destination).await;
+    assert!(
+        matches!(
+            moved,
+            Err(ReportError::SendReportError(
+                SendReportError::AuthorizationDenied
+            ))
+        ),
+        "{moved:?}"
+    );
+    assert_eq!(report_folder(&scoped).await, "default");
 
     assert_eq!(mv(vec![&plain]).await.0, StatusCode::OK);
     assert_eq!(report_folder(&plain).await, destination);

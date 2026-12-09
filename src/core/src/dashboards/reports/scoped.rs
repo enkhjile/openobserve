@@ -104,6 +104,14 @@ pub async fn check_move(org: &str, report_ids: &[String]) -> std::result::Result
     Ok(())
 }
 
+/// [`check_move`] on the row `move_to_folder` writes back, so a save in between cannot slip past.
+pub fn check_movable(report: &Report) -> std::result::Result<(), SendReportError> {
+    if infra::rbac::enabled() && report.execution_context.is_some() {
+        return Err(SendReportError::AuthorizationDenied);
+    }
+    Ok(())
+}
+
 pub async fn bind(report: &mut Report, email: &str, folder: &str) -> Result<()> {
     if !infra::rbac::enabled() {
         return Ok(());
