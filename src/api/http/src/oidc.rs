@@ -71,10 +71,11 @@ async fn login(headers: HeaderMap) -> Response {
     }
     let binding = oidc::random_secret();
     let result = async {
-        let request = oidc::provider().await?.begin(&binding).await?;
+        let request = oidc::provider().await?.begin().await?;
         let name = browser_transactions::cookie_for_state(&cfg.oidc, &request.state)
             .context("invalid provider state")?;
         browser_transactions::register(&binding).await?;
+        browser_transactions::save_pending(&request.state, &binding, &request.pending).await?;
         anyhow::Ok((request.url, name))
     }
     .await;
@@ -103,10 +104,8 @@ async fn callback(headers: HeaderMap, Query(query): Query<Callback>) -> Response
         let (state, name) = transaction.as_ref().context("invalid OIDC state")?;
         let binding = oidc::unique_cookie(&headers, name)?.context("missing OIDC transaction")?;
         let code = query.code.as_deref().context("missing OIDC code")?;
-        let identity = oidc::provider()
-            .await?
-            .complete(code, state, binding)
-            .await?;
+        let pending = browser_transactions::take_pending(state, binding).await?;
+        let identity = oidc::provider().await?.complete(code, pending).await?;
         let marker = browser_transactions::marker(binding);
         let (secret, session) = oidc::establish(identity, &headers, &marker).await?;
         // Native sessions end only once sign-in succeeded; if they cannot, the new one is retired.

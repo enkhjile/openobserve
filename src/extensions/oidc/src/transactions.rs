@@ -1,8 +1,4 @@
-use std::{
-    collections::HashMap,
-    sync::Mutex,
-    time::{Duration, Instant},
-};
+use std::time::Duration;
 
 use openidconnect::{Nonce, PkceCodeVerifier};
 use sha2::{Digest, Sha256};
@@ -11,132 +7,76 @@ use subtle::ConstantTimeEq;
 use crate::Error;
 
 pub const TRANSACTION_TTL: Duration = Duration::from_secs(300);
-const MAX_TRANSACTIONS: usize = 4096;
 
-#[derive(Default)]
-pub(crate) struct Transactions(Mutex<HashMap<[u8; 32], Transaction>>);
+/// The one-time secrets a login needs at its callback. The caller stores them, so the callback
+/// may reach any node.
+pub struct PendingLogin {
+    pub(crate) nonce: Nonce,
+    pub(crate) pkce: PkceCodeVerifier,
+}
 
-impl Transactions {
-    pub(crate) fn insert(
-        &self,
-        state: &str,
-        binding: &str,
-        nonce: Nonce,
-        pkce: PkceCodeVerifier,
-        now: Instant,
-    ) -> Result<(), Error> {
-        if binding.len() < 32 || binding.len() > 256 {
-            return Err(Error::TransactionRejected);
-        }
-        let mut pending = self.0.lock().map_err(|_| Error::TransactionRejected)?;
-        pending.retain(|_, transaction| now.duration_since(transaction.created) < TRANSACTION_TTL);
-        if pending.len() >= MAX_TRANSACTIONS {
-            return Err(Error::Capacity);
-        }
-        pending.insert(
-            digest(state),
-            Transaction {
-                binding: digest(binding),
-                nonce,
-                pkce,
-                created: now,
-            },
-        );
-        Ok(())
+impl PendingLogin {
+    /// Text to keep server-side until the callback, bound to the browser that started the login.
+    pub fn to_stored(&self, browser_binding: &str) -> String {
+        format!(
+            "{}.{}.{}",
+            digest(browser_binding),
+            self.nonce.secret(),
+            self.pkce.secret()
+        )
     }
 
-    pub(crate) fn take(
-        &self,
-        state: &str,
-        binding: &str,
-        now: Instant,
-    ) -> Result<Transaction, Error> {
-        if state.len() > 256 || binding.len() > 256 {
+    /// Refuses text that another browser's login stored.
+    pub fn from_stored(stored: &str, browser_binding: &str) -> Result<Self, Error> {
+        let mut parts = stored.splitn(3, '.');
+        let (Some(bound), Some(nonce), Some(pkce)) = (parts.next(), parts.next(), parts.next())
+        else {
             return Err(Error::TransactionRejected);
-        }
-        let transaction = self
-            .0
-            .lock()
-            .map_err(|_| Error::TransactionRejected)?
-            .remove(&digest(state))
-            .ok_or(Error::TransactionRejected)?;
-        if now.duration_since(transaction.created) >= TRANSACTION_TTL
-            || !bool::from(transaction.binding.ct_eq(&digest(binding)))
+        };
+        if nonce.is_empty()
+            || pkce.is_empty()
+            || !bool::from(bound.as_bytes().ct_eq(digest(browser_binding).as_bytes()))
         {
             return Err(Error::TransactionRejected);
         }
-        Ok(transaction)
+        Ok(Self {
+            nonce: Nonce::new(nonce.to_owned()),
+            pkce: PkceCodeVerifier::new(pkce.to_owned()),
+        })
     }
 }
 
-pub(crate) struct Transaction {
-    binding: [u8; 32],
-    pub(crate) nonce: Nonce,
-    pub(crate) pkce: PkceCodeVerifier,
-    created: Instant,
-}
-
-fn digest(value: &str) -> [u8; 32] {
-    Sha256::digest(value.as_bytes()).into()
+fn digest(value: &str) -> String {
+    format!("{:x}", Sha256::digest(value.as_bytes()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn insert(transactions: &Transactions, state: &str, now: Instant) {
-        transactions
-            .insert(
-                state,
-                "12345678901234567890123456789012",
-                Nonce::new("nonce".into()),
-                PkceCodeVerifier::new("verifier".into()),
-                now,
-            )
-            .unwrap();
-    }
-
     #[test]
-    fn state_is_single_use_browser_bound_and_expires() {
-        let transactions = Transactions::default();
-        let now = Instant::now();
-        let binding = "12345678901234567890123456789012";
-        insert(&transactions, "valid", now);
-        assert!(transactions.take("invalid", binding, now).is_err());
-        assert!(transactions.take("valid", binding, now).is_ok());
-        assert!(transactions.take("valid", binding, now).is_err());
-        insert(&transactions, "wrong-browser", now);
-        assert!(
-            transactions
-                .take("wrong-browser", "another-browser", now)
-                .is_err()
-        );
-        assert!(transactions.take("wrong-browser", binding, now).is_err());
-        insert(&transactions, "expired", now);
-        assert!(
-            transactions
-                .take("expired", binding, now + TRANSACTION_TTL)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn pending_transactions_are_bounded_and_expiry_reclaims_capacity() {
-        let transactions = Transactions::default();
-        let now = Instant::now();
-        for n in 0..MAX_TRANSACTIONS {
-            insert(&transactions, &n.to_string(), now);
+    fn stored_form_round_trips_only_for_the_starting_browser() {
+        let pending = PendingLogin {
+            nonce: Nonce::new_random(),
+            pkce: PkceCodeVerifier::new("verifier-value".into()),
+        };
+        let stored = pending.to_stored("browser");
+        let restored = PendingLogin::from_stored(&stored, "browser").unwrap();
+        assert_eq!(restored.nonce.secret(), pending.nonce.secret());
+        assert_eq!(restored.pkce.secret(), "verifier-value");
+        assert!(PendingLogin::from_stored(&stored, "another-browser").is_err());
+        let bound = digest("browser");
+        for broken in [
+            String::new(),
+            bound.clone(),
+            format!("{bound}.nonce"),
+            format!("{bound}..verifier"),
+            format!("{bound}.nonce."),
+        ] {
+            assert!(
+                PendingLogin::from_stored(&broken, "browser").is_err(),
+                "{broken}"
+            );
         }
-        assert!(matches!(
-            transactions.insert(
-                "full",
-                "12345678901234567890123456789012",
-                Nonce::new("n".into()),
-                PkceCodeVerifier::new("v".into()),
-                now
-            ),
-            Err(Error::Capacity)
-        ));
-        insert(&transactions, "reclaimed", now + TRANSACTION_TTL);
     }
 }

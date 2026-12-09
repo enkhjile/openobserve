@@ -18,7 +18,7 @@ All `ZO_OIDC_*` settings are read once at startup and validated before the serve
 | `ZO_OIDC_PROVISIONING_ENABLED` | `false` | Create accounts for new identities that have a verified email. |
 | `ZO_OIDC_ONLY` | `false` | Refuse human password login, including Basic auth over HTTP and gRPC. Requires `ZO_OIDC_ENABLED`. |
 | `ZO_OIDC_EMERGENCY_USER` | empty | Existing root account that may still use its password when `ZO_OIDC_ONLY` is set. |
-| `ZO_OIDC_SESSION_MAX_AGE` | `3600` | Session lifetime in seconds (1–86400), further capped by the ID token's expiry. |
+| `ZO_OIDC_SESSION_MAX_AGE` | `3600` | Session lifetime in seconds (1–86400). |
 | `ZO_OIDC_COOKIE_SECURE` | `true` | Mark cookies `Secure`. Turning it off also requires `ZO_OIDC_ALLOW_INSECURE_HTTP`. |
 | `ZO_OIDC_ALLOW_INSECURE_HTTP` | `false` | Development only: allow plain-HTTP provider and callback URLs. |
 
@@ -47,7 +47,7 @@ The first login binds the identity to the account's internal user ID. Deleting a
 
 The callback verifies the provider's signed ID token and starts a new opaque server session in an HttpOnly cookie; provider tokens never reach the browser. Sessions are not refreshed: users sign in again when one expires. Every request rechecks the session and the bound account, so deleting the account ends access immediately.
 
-Sign Out revokes the session on the server, and a direct visit to `/web/logout` asks for confirmation first. Logout does not end the provider's own session, so the next sign-in may complete without a prompt. Sign-ins in progress are held in server memory and must be restarted after a server restart.
+Sign Out revokes the session on the server, and a direct visit to `/web/logout` asks for confirmation first. Logout does not end the provider's own session, so the next sign-in may complete without a prompt. Sign-ins in progress are kept in the metadata database for five minutes, so the callback may reach any node and survives a restart.
 
 ## Deployment
 

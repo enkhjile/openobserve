@@ -310,6 +310,16 @@ pub async fn bootstrap(email: &str, organization: &str) -> Result<PolicyDocument
     bootstrap_on(db::get_orm_client_rw().await, email, organization).await
 }
 
+/// Drops a departed member's grants, so a later re-invite starts without their old rights.
+pub async fn revoke_departed(organization: &str, subject: Option<&str>) {
+    let Some(subject) = subject.filter(|_| enabled()) else {
+        return;
+    };
+    if let Err(e) = revoke_subject_on(db::get_orm_client_rw().await, organization, subject).await {
+        log::error!("[RBAC] removing the grants of {subject} in {organization}: {e}");
+    }
+}
+
 async fn visible_organizations_on<C: ConnectionTrait>(
     db: &C,
     subject: &str,
@@ -407,6 +417,15 @@ async fn read_policy_on<C: ConnectionTrait>(
 }
 
 async fn read_policy_text_on<C: ConnectionTrait>(client: &C, organization: &str) -> Result<String> {
+    policy_text_on(client, organization)
+        .await?
+        .context("RBAC policy has not been initialized")
+}
+
+async fn policy_text_on<C: ConnectionTrait>(
+    client: &C,
+    organization: &str,
+) -> Result<Option<String>> {
     validate_organization(organization)?;
     let row = client
         .query_one(Statement::from_sql_and_values(
@@ -414,9 +433,45 @@ async fn read_policy_text_on<C: ConnectionTrait>(client: &C, organization: &str)
             format!("{POLICY_VALUE}$1"),
             [organization.into()],
         ))
-        .await?
-        .context("RBAC policy has not been initialized")?;
-    Ok(row.try_get("", "value")?)
+        .await?;
+    Ok(row.map(|row| row.try_get("", "value")).transpose()?)
+}
+
+/// Removes every grant of `subject`, retrying when a concurrent save wins the write.
+async fn revoke_subject_on<C: ConnectionTrait>(
+    client: &C,
+    organization: &str,
+    subject: &str,
+) -> Result<()> {
+    for _ in 0..3 {
+        let Some(raw) = policy_text_on(client, organization).await? else {
+            return Ok(());
+        };
+        let current = decode_policy(raw.as_bytes(), organization)?;
+        if !current.grants.iter().any(|grant| grant.subject == subject) {
+            return Ok(());
+        }
+        let mut document = current.clone();
+        document.grants.retain(|grant| grant.subject != subject);
+        // Without an administrator no one could manage or even decode the policy again.
+        if !has_org_admin(&document) {
+            log::warn!(
+                "[RBAC] kept the last organization administrator {subject} in {organization}"
+            );
+            return Ok(());
+        }
+        document.version = current
+            .version
+            .checked_add(1)
+            .context("RBAC version overflow")?;
+        if write_policy_on(client, &document, Some(current))
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("RBAC policy kept changing during the revocation")
 }
 
 async fn replace_policy_on<C: ConnectionTrait>(
@@ -454,13 +509,17 @@ async fn replace_policy_on<C: ConnectionTrait>(
         grants,
     };
     document.validate()?;
-    for grant in &document.grants {
+    // An unchanged grant of a departed subject is inert, so it must not block every later save.
+    for grant in document
+        .grants
+        .iter()
+        .filter(|g| !current.grants.contains(g))
+    {
         validate_subject_on(client, &grant.subject, organization).await?;
     }
 
     ensure!(
-        document.grants.iter().any(|grant| grant.role == Role::Admin
-            && grant.resources.contains(&Resource::organization())),
+        has_org_admin(&document),
         "policy requires an organization administrator"
     );
     write_policy_on(client, &document, Some(current)).await?;
@@ -533,6 +592,12 @@ fn decide(
             Ok(true)
         })
         .collect()
+}
+
+fn has_org_admin(document: &PolicyDocument) -> bool {
+    document.grants.iter().any(|grant| {
+        grant.role == Role::Admin && grant.resources.contains(&Resource::organization())
+    })
 }
 
 fn decode_policy(bytes: &[u8], organization: &str) -> Result<PolicyDocument> {
@@ -820,12 +885,17 @@ mod tests {
                 .await
                 .is_err()
         );
+        let mut reassigned = policy.grants.clone();
+        reassigned.last_mut().unwrap().role = Role::Viewer;
         assert!(
-            replace_policy_on(&db, "root@example.test", "org", 2, policy.grants.clone())
+            replace_policy_on(&db, "root@example.test", "org", 2, reassigned)
                 .await
                 .is_err()
         );
         assert_eq!(read_policy_on(&db, "org").await.unwrap().version, 2);
+        replace_policy_on(&db, "root@example.test", "org", 2, policy.grants.clone())
+            .await
+            .unwrap();
         validate_subject_on(&db, "root-id", "org").await.unwrap();
         let mut without_root_grant = policy.clone();
         without_root_grant
@@ -842,9 +912,54 @@ mod tests {
                 )
                 .unwrap()
         );
-        replace_policy_on(&db, "root@example.test", "org", 2, original.grants)
+        replace_policy_on(&db, "root@example.test", "org", 3, original.grants)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn revoking_a_departed_member_keeps_a_reinvite_from_restoring_old_rights() {
+        let db = database().await;
+        let original = bootstrap_on(&db, "root@example.test", "org").await.unwrap();
+        let mut grants = original.grants.clone();
+        grants.push(Grant {
+            subject: "viewer-id".into(),
+            role: Role::Viewer,
+            resources: vec![Resource::stream("logs", "api")],
+        });
+        replace_policy_on(&db, "root@example.test", "org", 1, grants)
+            .await
+            .unwrap();
+        db.execute_unprepared("DELETE FROM org_users WHERE email = 'viewer@example.test'")
+            .await
+            .unwrap();
+        revoke_subject_on(&db, "org", "viewer-id").await.unwrap();
+        let policy = read_policy_on(&db, "org").await.unwrap();
+        assert_eq!(policy.version, 3);
+        assert_eq!(policy.grants, original.grants);
+        revoke_subject_on(&db, "org", "viewer-id").await.unwrap();
+        assert_eq!(read_policy_on(&db, "org").await.unwrap().version, 3);
+        revoke_subject_on(&db, "uninitialized", "viewer-id")
+            .await
+            .unwrap();
+        revoke_subject_on(&db, "org", "root-id").await.unwrap();
+        assert_eq!(read_policy_on(&db, "org").await.unwrap(), policy);
+
+        db.execute_unprepared("INSERT INTO org_users VALUES ('viewer@example.test', 'org')")
+            .await
+            .unwrap();
+        assert_eq!(
+            allowed_subject_resource_actions_on(
+                &db,
+                "viewer-id",
+                "org",
+                &[Action::Query],
+                &[Resource::stream("logs", "api")]
+            )
+            .await
+            .unwrap(),
+            vec![false]
+        );
     }
 
     #[tokio::test]

@@ -49,6 +49,8 @@ fn secret_has_cryptographic_entropy_and_is_distinct() {
 fn requests_can_run_in_multithreaded_http_handlers() {
     fn requires_send<T: Send>(_: T) {}
     let provider = OidcProvider::new(settings()).unwrap();
-    requires_send(provider.begin("browser"));
-    requires_send(provider.complete("code", "state", "browser"));
+    requires_send(async {
+        let request = provider.begin().await?;
+        provider.complete("code", request.pending).await
+    });
 }

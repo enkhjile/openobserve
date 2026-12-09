@@ -4,7 +4,7 @@ Scope: authorization decisions inside OpenObserve once a request is authenticate
 
 | Boundary | Protection |
 | --- | --- |
-| Identity | Grants name stable user IDs or ingestion-token rows, never emails or caller-supplied headers. An organization ingestion token acts only as its own row, whatever username it is sent with. A member removed from the organization loses all grants at once. |
+| Identity | Grants name stable user IDs or ingestion-token rows, never emails or caller-supplied headers. An organization ingestion token acts only as its own row, whatever username it is sent with. A member removed from the organization loses all grants at once, and the grants are deleted so a later re-invite does not restore them; only the last organization administrator's grant is kept, so the policy stays manageable. |
 | Policy | Each organization's policy is a versioned document in the primary metadata database. Updates are compare-and-swap, so a concurrent or stale edit is refused. A missing, malformed or unreadable policy denies. Root has no bypass after bootstrap. Role changes are themselves authorized, so a caller cannot grant itself more. |
 | HTTP routes | Every route has a declared permission; undeclared routes, including ones added upstream, are refused. Org ingestion tokens are accepted only on supported ingestion routes. |
 | Search | SQL is parsed and every stream it names is authorized before schemas or storage are read; table functions, unresolved sources and query functions are refused, and shared result caches are bypassed. A search with no verified caller is denied. The caller is carried into background tasks and to other querier nodes, which check it again. |

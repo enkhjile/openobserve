@@ -250,13 +250,8 @@ pub async fn establish(
         "expired OIDC identity"
     );
     let binding = resolve_identity(&cfg.oidc, links, &identity).await?;
-    let expires_at = identity
-        .expires_at
-        .min(chrono::Utc::now().timestamp() + cfg.oidc.session_max_age);
-    ensure!(
-        expires_at > chrono::Utc::now().timestamp(),
-        "expired OIDC identity"
-    );
+    // The ID token's expiry bounds when it is accepted, not how long the session lasts.
+    let expires_at = chrono::Utc::now().timestamp() + cfg.oidc.session_max_age;
     let session = Session {
         issuer: identity.issuer,
         subject: identity.subject,

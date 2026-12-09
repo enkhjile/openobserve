@@ -19,7 +19,7 @@ mod transactions;
 use std::fmt;
 
 pub use provider::{AuthorizationRequest, OidcProvider, ProviderSettings, VerifiedIdentity};
-pub use transactions::TRANSACTION_TTL;
+pub use transactions::{PendingLogin, TRANSACTION_TTL};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -27,7 +27,6 @@ pub enum Error {
     ProviderUnavailable,
     InvalidResponse,
     TransactionRejected,
-    Capacity,
 }
 
 impl fmt::Display for Error {
@@ -37,7 +36,6 @@ impl fmt::Display for Error {
             Self::ProviderUnavailable => "identity provider unavailable",
             Self::InvalidResponse => "identity provider response rejected",
             Self::TransactionRejected => "login transaction rejected or expired",
-            Self::Capacity => "too many pending login requests",
         })
     }
 }

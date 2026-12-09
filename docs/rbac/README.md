@@ -58,7 +58,7 @@ Upgrade every node, including schedulers, ingesters and queriers, before enablin
 | Ingester | Write to the named streams only. Cannot query, export, delete or administer. |
 | Exporter | Read, query and download the named streams. |
 
-A user may hold several grants; permissions add up within their resources. Stream grants name the stream type and exact stream. Removing a member's organization membership disables their grants immediately. An organization ingestion token can hold only Ingester grants on named streams, and acts as the token itself, whatever username it is sent with.
+A user may hold several grants; permissions add up within their resources. Stream grants name the stream type and exact stream. Removing a member's organization membership disables their grants immediately and deletes them, so inviting the person again starts with no grants. The last organization administrator's grant is kept, because a policy without one could not be managed again. A grant that names a departed member or a deleted token does not block later policy saves. An organization ingestion token can hold only Ingester grants on named streams, and acts as the token itself, whatever username it is sent with.
 
 ## What is enforced
 

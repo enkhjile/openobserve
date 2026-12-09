@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use url::Url;
 
-use crate::{Error, transactions::Transactions};
+use crate::{Error, transactions::PendingLogin};
 
 const DISCOVERY_FAILURE_TTL: Duration = Duration::from_secs(2);
 const METADATA_TTL: Duration = Duration::from_secs(300);
@@ -65,7 +65,6 @@ pub struct OidcProvider {
     settings: ProviderSettings,
     http: Transport,
     metadata: Mutex<MetadataCache>,
-    transactions: Transactions,
 }
 
 impl OidcProvider {
@@ -86,11 +85,10 @@ impl OidcProvider {
             settings,
             http: transport,
             metadata: Mutex::new(MetadataCache::default()),
-            transactions: Transactions::default(),
         })
     }
 
-    pub async fn begin(&self, browser_binding: &str) -> Result<AuthorizationRequest, Error> {
+    pub async fn begin(&self) -> Result<AuthorizationRequest, Error> {
         let client = self.client(self.metadata(false).await?)?;
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
         let mut request = client
@@ -106,28 +104,22 @@ impl OidcProvider {
             }
         }
         let (url, state, nonce) = request.url();
-        self.transactions.insert(
-            state.secret(),
-            browser_binding,
-            nonce,
-            verifier,
-            Instant::now(),
-        )?;
         Ok(AuthorizationRequest {
             url: url.to_string(),
             state: state.secret().to_owned(),
+            pending: PendingLogin {
+                nonce,
+                pkce: verifier,
+            },
         })
     }
 
+    /// `pending` is what `begin` returned for this login, taken once from the caller's store.
     pub async fn complete(
         &self,
         code: &str,
-        state: &str,
-        browser_binding: &str,
+        pending: PendingLogin,
     ) -> Result<VerifiedIdentity, Error> {
-        let transaction = self
-            .transactions
-            .take(state, browser_binding, Instant::now())?;
         if code.is_empty() || code.len() > 8192 {
             return Err(Error::InvalidResponse);
         }
@@ -135,17 +127,17 @@ impl OidcProvider {
         let response = client
             .exchange_code(AuthorizationCode::new(code.to_owned()))
             .map_err(|_| Error::InvalidResponse)?
-            .set_pkce_verifier(transaction.pkce)
+            .set_pkce_verifier(pending.pkce)
             .request_async(&self.http)
             .await
             .map_err(|_| Error::InvalidResponse)?;
-        if let Ok(identity) = self.verify(&response, &transaction.nonce, code, &client) {
+        if let Ok(identity) = self.verify(&response, &pending.nonce, code, &client) {
             return Ok(identity);
         }
         // Retry verification with rotated keys, never replay the already consumed authorization
         // code.
         let refreshed = self.client(self.metadata(true).await?)?;
-        self.verify(&response, &transaction.nonce, code, &refreshed)
+        self.verify(&response, &pending.nonce, code, &refreshed)
     }
 
     fn client(&self, metadata: CoreProviderMetadata) -> Result<DiscoveredClient, Error> {
@@ -379,6 +371,7 @@ struct MetadataCache {
 pub struct AuthorizationRequest {
     pub url: String,
     pub state: String,
+    pub pending: PendingLogin,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -453,9 +446,9 @@ mod tests {
         .unwrap();
         provider.metadata.lock().await.value = Some((Instant::now(), metadata));
         assert!(provider.metadata(true).await.is_err());
-        assert!(provider.begin(&crate::random_secret()).await.is_ok());
+        assert!(provider.begin().await.is_ok());
         provider.metadata.lock().await.value.as_mut().unwrap().0 = Instant::now() - METADATA_TTL;
-        assert!(provider.begin(&crate::random_secret()).await.is_err());
+        assert!(provider.begin().await.is_err());
         provider.metadata.lock().await.failed_at = Some(Instant::now() - DISCOVERY_FAILURE_TTL);
         assert!(provider.metadata(true).await.is_err());
     }

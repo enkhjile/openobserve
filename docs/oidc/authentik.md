@@ -31,5 +31,5 @@ Record the OpenObserve commit, Authentik version, issuer, signing algorithm, dat
 10. After Authentik rotates its signing key, login still works; a token signed with an unrelated key is refused.
 11. With `ZO_OIDC_ONLY`, native login and Basic auth with a human password fail, except for the emergency root with its correct password. After an emergency browser login over HTTPS, its `auth_tokens` cookie is Secure and HttpOnly (the Compose example sets `ZO_COOKIE_SECURE_ONLY=true`).
 12. OTLP ingestion, organization ingestion tokens and service-account API access keep working.
-13. After a restart, existing sessions stay valid until they expire, and a sign-in that was in progress has to start again.
+13. After a restart, existing sessions stay valid until they expire, and a sign-in that was in progress can still complete.
 14. Login works through the production reverse proxy, including any `ZO_BASE_URI` prefix.
